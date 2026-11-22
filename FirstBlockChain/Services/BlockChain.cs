@@ -1,6 +1,7 @@
 ﻿using FirstBlockChain.Models;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -14,9 +15,12 @@ public class BlockChain
     private readonly MiningService _miningService;
     private readonly TransactionService _transactionService;
     private readonly BalanceService _balanceService;
+    public Mempool Mempool { get; private set; } = new Mempool();
+
     public int Difficulty { get; set; }
     public readonly double _targetBlockTime = 5;
     public readonly int _adjustmentInterval = 5;
+    public int MaxTransactionsPerBlock { get; private set; } = 5;
 
     public BlockChain(int difficulty)
     {
@@ -43,44 +47,49 @@ public class BlockChain
         Chain.Add(genesisBlock);
     }
 
-    public void AddBlock(List<Transaction> transactions, string minerAddress) 
+    public bool MinePending(string minerAddress) 
     {
-        var blockTransactions = new List<Transaction>
-        {
-            Transaction.CreateCoinbaseTransaction(minerAddress, 50)
-        };
+        var batchTransactions = Mempool.Peek(MaxTransactionsPerBlock);
+        var transactionCopy = new List<Transaction>(batchTransactions);
+        var coinbaseTransaction = Transaction.CreateCoinbaseTransaction(minerAddress, 50);
+        transactionCopy.Insert(0, coinbaseTransaction);
 
-        foreach (var tx in transactions) 
+        foreach (var tx in transactionCopy)
         {
-            if (!_transactionService.ValidateTransaction(tx).isValid) 
-            {
-                Console.WriteLine($"Invalid transaction: {tx.ToString()}");
-                throw new ArgumentException("Invalid transaction detected. Block not added.");
-            }
-
-            if (!_balanceService.HasSufficientBalance(tx.From, tx.Amount, Chain, blockTransactions)) 
+            if (tx.IsCoinbase) continue;
+            if (!_balanceService.HasSufficientBalance(tx.From, tx.Amount, Chain, batchTransactions.Where(t => t.Id != tx.Id).ToList()))
             {
                 Console.WriteLine($"Insufficient balance for transaction: {tx.ToString()}");
                 throw new ArgumentException("Insufficient balance for transaction. Block not added.");
             }
-
-            blockTransactions.Add(tx);
         }
 
         var previousBlock = Chain[Chain.Count - 1];
         var newBlock = new Block
         {
             Index = previousBlock.Index + 1,
-            Transactions = blockTransactions,
+            Transactions = transactionCopy,
             PreviousHash = previousBlock.Hash,
             Timestamp = DateTime.UtcNow
         };
         _miningService.MineBlock(newBlock, Difficulty);
         Chain.Add(newBlock);
+        Mempool.RemoveTransactions(batchTransactions);
 
         if (newBlock.Index % _adjustmentInterval == 0) 
         {
             AdjustDifficulty();
+        }
+
+        return true;
+    }
+
+    public void AddTransaction(Transaction transaction) 
+    {
+        var result = Mempool.AddTransactionToMempool(transaction);
+        if (!result.isSuccess) 
+        {
+            throw new ArgumentException(result.message);
         }
     }
 

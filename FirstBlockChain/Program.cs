@@ -20,7 +20,7 @@ internal class Program
 
         foreach (var wallet in wallets)
         {
-            blockChain.AddBlock(new List<Transaction>(), wallet.Address);
+            blockChain.MinePending(wallet.Address);
         }
 
         var listOfTransactions = new List<Transaction>
@@ -36,10 +36,11 @@ internal class Program
         Console.WriteLine("3. Display the blockchain");
         Console.WriteLine("4. Is the blockchain valid?");
         Console.WriteLine("5. Check balance");
-        Console.WriteLine("6. Exit");
+        Console.WriteLine("6. Display mempool");
+        Console.WriteLine("7. Exit");
         var enter = Console.ReadLine();
 
-        while (enter != "6")
+        while (enter != "7")
         {
             switch (enter)
             {
@@ -77,7 +78,8 @@ internal class Program
                     }
 
                     var transaction = transactionService.CreateTransaction(sender, receiver.Address, amount);
-                    listOfTransactions.Add(transaction);
+                    blockChain.Mempool.AddTransactionToMempool(transaction);
+                    Console.WriteLine("Transaction added to mempool.");
                     break;
                 case "2":
                     Console.WriteLine("Enter miner name:");
@@ -92,7 +94,7 @@ internal class Program
 
                     try
                     {
-                        blockChain.AddBlock(listOfTransactions, miner.Address);
+                        blockChain.MinePending(miner.Address);
                     }
                     catch (ArgumentException ex)
                     {
@@ -120,6 +122,9 @@ internal class Program
                         Console.WriteLine("Wallet not found.");
                     }
                     break;
+                case "6":
+                    displayService.DisplayMempool(blockChain.Mempool);
+                    break;
                 default:
                     Console.WriteLine("Invalid option. Please try again.");
                     break;
@@ -130,7 +135,8 @@ internal class Program
             Console.WriteLine("3. Display the blockchain");
             Console.WriteLine("4. Is the blockchain valid?");
             Console.WriteLine("5. Check balance");
-            Console.WriteLine("6. Exit");
+            Console.WriteLine("6. Display mempool");
+            Console.WriteLine("7. Exit");
             enter = Console.ReadLine();
         }
     }

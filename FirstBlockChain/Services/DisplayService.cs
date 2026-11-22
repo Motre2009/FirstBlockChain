@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
+using FirstBlockChain.Models;
 
 namespace FirstBlockChain.Services;
 
@@ -23,5 +24,15 @@ public class DisplayService
             }
             Console.WriteLine(new string('-', 50));
         }
+    }
+
+    public void DisplayMempool(Mempool mempool)
+    {
+        Console.WriteLine("Pending Transactions in Mempool:");
+        foreach (var transaction in mempool.transactionsPending)
+        {
+            Console.WriteLine($"{transaction.ToRawString()}");
+        }
+        Console.WriteLine(new string('-', 50));
     }
 }
