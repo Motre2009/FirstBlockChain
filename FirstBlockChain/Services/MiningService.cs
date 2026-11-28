@@ -20,6 +20,7 @@ public class MiningService
     public void MineBlock(Block block, int difficulty)
     {
         string target = new string('0', difficulty);
+        block.Difficulty = difficulty;
         var stopwatch = Stopwatch.StartNew();
         while (true)
         {

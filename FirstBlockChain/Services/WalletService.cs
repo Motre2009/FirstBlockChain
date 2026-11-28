@@ -26,4 +26,9 @@ public class WalletService
         ecdsa.ImportSubjectPublicKeyInfo(publicKey, out _);
         return ecdsa.VerifyData(data, signature, HashAlgorithmName.SHA256);
     }
+
+    public string GetAdress(byte[] publickey)
+    {
+        return Convert.ToBase64String(publickey)[^10..];
+    }
 }

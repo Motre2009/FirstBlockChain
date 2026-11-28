@@ -23,8 +23,37 @@ public class HashingService
 
     public string ComputeHashBlock(Block block) 
     {
-        var transactionData = string.Concat(block.Transactions.Select(t => t.ToRawString()));
-        string blockData = $"{block.Index}{block.Timestamp}{transactionData}{block.PreviousHash}{block.Nonce}";
+        string blockData = $"{block.Index}{block.Timestamp}{block.MerkleRoot}{block.PreviousHash}{block.Nonce}{block.Difficulty}";
         return ComputeHash(blockData);
+    }
+
+    public string ComputeMerkleRoot(List<Transaction> transactions) 
+    {
+        if (transactions == null || transactions.Count == 0)
+        {
+            return string.Empty;
+        }
+    
+        var hashes = transactions.Select(t => ComputeHash(t.ToRawString())).ToList();
+
+        while (hashes.Count > 1) 
+        {
+            var newHashes = new List<string>();
+            for (int i = 0; i < hashes.Count; i += 2)
+            {
+                if (i + 1 < hashes.Count)
+                {
+                    var combinedHash = ComputeHash(hashes[i] + hashes[i + 1]);
+                    newHashes.Add(combinedHash);
+                }
+                else
+                {
+                    newHashes.Add(hashes[i]);
+
+                }
+            }
+            hashes = newHashes;
+        }
+        return hashes[0];
     }
 }

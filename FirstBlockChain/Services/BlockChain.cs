@@ -20,7 +20,8 @@ public class BlockChain
     public int Difficulty { get; set; }
     public readonly double _targetBlockTime = 5;
     public readonly int _adjustmentInterval = 5;
-    public int MaxTransactionsPerBlock { get; private set; } = 5;
+    public int MaxTransactionsPerBlock { get; private set; } = 2;
+    private readonly decimal minerReward = 30;
 
     public BlockChain(int difficulty)
     {
@@ -33,8 +34,8 @@ public class BlockChain
         CreateGenesisBlock();
     }
 
-    private void CreateGenesisBlock() 
-    { 
+    private void CreateGenesisBlock()
+    {
         var genesisBlock = new Block
         {
             Index = 0,
@@ -42,27 +43,17 @@ public class BlockChain
             PreviousHash = "0",
             Timestamp = DateTime.UtcNow
         };
-
+        genesisBlock.MerkleRoot = _hashingService.ComputeMerkleRoot(genesisBlock.Transactions);
         _miningService.MineBlock(genesisBlock, Difficulty);
         Chain.Add(genesisBlock);
     }
 
-    public bool MinePending(string minerAddress) 
+    public bool MinePending(string minerAddress)
     {
-        var batchTransactions = Mempool.Peek(MaxTransactionsPerBlock);
+        var batchTransactions = Mempool.Peek(MaxTransactionsPerBlock - 1);
         var transactionCopy = new List<Transaction>(batchTransactions);
-        var coinbaseTransaction = Transaction.CreateCoinbaseTransaction(minerAddress, 50);
+        var coinbaseTransaction = Transaction.CreateCoinbaseTransaction(minerAddress, minerReward);
         transactionCopy.Insert(0, coinbaseTransaction);
-
-        foreach (var tx in transactionCopy)
-        {
-            if (tx.IsCoinbase) continue;
-            if (!_balanceService.HasSufficientBalance(tx.From, tx.Amount, Chain, batchTransactions.Where(t => t.Id != tx.Id).ToList()))
-            {
-                Console.WriteLine($"Insufficient balance for transaction: {tx.ToString()}");
-                throw new ArgumentException("Insufficient balance for transaction. Block not added.");
-            }
-        }
 
         var previousBlock = Chain[Chain.Count - 1];
         var newBlock = new Block
@@ -72,11 +63,18 @@ public class BlockChain
             PreviousHash = previousBlock.Hash,
             Timestamp = DateTime.UtcNow
         };
+
+        if (!ValidateBlockTransactions(newBlock, Chain))
+        {
+            return false;
+        }
+
+        newBlock.MerkleRoot = _hashingService.ComputeMerkleRoot(newBlock.Transactions);
         _miningService.MineBlock(newBlock, Difficulty);
         Chain.Add(newBlock);
         Mempool.RemoveTransactions(batchTransactions);
 
-        if (newBlock.Index % _adjustmentInterval == 0) 
+        if (newBlock.Index % _adjustmentInterval == 0)
         {
             AdjustDifficulty();
         }
@@ -84,28 +82,42 @@ public class BlockChain
         return true;
     }
 
-    public void AddTransaction(Transaction transaction) 
+    public void AddTransaction(Transaction transaction)
     {
+        if (Chain.SelectMany(b => b.Transactions).Any(t => t.Id == transaction.Id)) 
+        {
+            throw new ArgumentException("Transaction already confirmed.");
+        }
+        if (transaction.IsCoinbase || transaction.From == "Coinbase")
+        {
+            throw new ArgumentException("Coinbase ERROR");
+        }
+
+        if (!_balanceService.HasSufficientBalance(transaction.From, transaction.Amount, Chain, Mempool.transactionsPending.ToList()))
+        {
+            Console.WriteLine($"Insufficient balance for transaction: {transaction.ToRawString()}");
+            throw new ArgumentException($"Insufficient balance for transaction: {transaction.ToRawString}");
+        }
         var result = Mempool.AddTransactionToMempool(transaction);
-        if (!result.isSuccess) 
+        if (!result.isSuccess)
         {
             throw new ArgumentException(result.message);
         }
     }
 
-    private void AdjustDifficulty() 
+    private void AdjustDifficulty()
     {
         var recent = Chain.Where(b => b.Index > 0).TakeLast(_adjustmentInterval).ToList();
         if (recent.Count == 0) return;
 
         var avgMiningTime = recent.Average(b => b.MiningDuration);
 
-        if (avgMiningTime < _targetBlockTime) 
+        if (avgMiningTime < _targetBlockTime)
         {
             Difficulty++;
             Console.WriteLine($"Difficulty increased to {Difficulty}");
-        } 
-        else if (avgMiningTime > _targetBlockTime) 
+        }
+        else if (avgMiningTime > _targetBlockTime)
         {
             Difficulty = Math.Max(1, Difficulty - 1);
             Console.WriteLine($"Difficulty decreased to {Difficulty}");
@@ -119,22 +131,57 @@ public class BlockChain
             var currentBlock = Chain[i];
             var previousBlock = Chain[i - 1];
 
-            if (currentBlock.Index == 0)
-            {
+            if (currentBlock.Index == 0) 
                 continue;
-            }
-            if (currentBlock.Hash != _hashingService.ComputeHashBlock(currentBlock))
-            {
+            if (currentBlock.Hash != _hashingService.ComputeHashBlock(currentBlock)) 
                 return false;
-            }
             if (currentBlock.PreviousHash != previousBlock.Hash)
-            {
                 return false;
-            }
-            if (currentBlock.Hash.Substring(0, Difficulty) != new string('0', Difficulty))
-            {
+            if (!currentBlock.Hash.StartsWith(new string('0', currentBlock.Difficulty))) 
                 return false;
-            }
+            var computedMerkleRoot = _hashingService.ComputeMerkleRoot(currentBlock.Transactions);
+            if (currentBlock.MerkleRoot != computedMerkleRoot)
+                return false;
+
+            if (i == 0)
+                if (currentBlock.Transactions.Count != 0 || currentBlock.Difficulty != 1 )
+                    return false;
+            if (!ValidateBlockTransactions(currentBlock, Chain.Take(i).ToList()))
+                return false;
+        }
+        return true;
+    }
+
+    public bool ValidateBlockTransactions(Block block, List<Block> chainHistory)
+    {
+        if (block.Transactions == null || block.Transactions.Count > MaxTransactionsPerBlock || block.Transactions.Count == 0)
+        {
+            return false;
+        }
+
+        var rewardTransaction = block.Transactions.FirstOrDefault();
+        if (rewardTransaction == null ||
+            !rewardTransaction.IsCoinbase ||
+            rewardTransaction.Amount != minerReward ||
+            rewardTransaction.From != "Coinbase" ||
+            string.IsNullOrWhiteSpace(rewardTransaction.To))
+        {
+            return false;
+        }
+
+        var ids = chainHistory.SelectMany(b => b.Transactions).Select(t => t.Id).ToHashSet();
+        var accepted = new List<Transaction>();
+
+        foreach (var tx in block.Transactions)
+        {
+            if (tx == rewardTransaction) continue;
+            if (tx.IsCoinbase || ids.Contains(tx.Id)) return false;
+
+            var validateResult = _transactionService.ValidateTransaction(tx);
+            if (!validateResult.isValid) return false;
+            if (!_balanceService.HasSufficientBalance(tx.From, tx.Amount, chainHistory, accepted)) return false;
+
+            accepted.Add(tx);
         }
         return true;
     }

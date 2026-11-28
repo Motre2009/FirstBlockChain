@@ -17,6 +17,7 @@ public class DisplayService
             Console.WriteLine($"Timestamp: {block.Timestamp}");
             Console.WriteLine($"Hash: {block.Hash}");
             Console.WriteLine($"Previous Hash: {block.PreviousHash}");
+            Console.WriteLine($"Merkle Root: {block.MerkleRoot}");
             Console.WriteLine($"Nonce: {block.Nonce}");
             foreach (var transaction in block.Transactions)
             {

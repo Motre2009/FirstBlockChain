@@ -19,6 +19,11 @@ public class Mempool
 
     public (bool isSuccess, string message) AddTransactionToMempool(Transaction tx)
     {
+        if (tx.IsCoinbase || tx.From == "Coinbase")
+        {
+            return (false, "Coinbase transactions are not allowed in the mempool.");
+        }
+
         if (!_transactionService.ValidateTransaction(tx).isValid) 
         {
             return (false, "Transaction invalid.");

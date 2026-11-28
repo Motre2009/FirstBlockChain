@@ -56,6 +56,9 @@ public class TransactionService
         if (!_walletService.VerifySignature(tx.SenderPublicKey, tx.GetDataToSign(), tx.Signature))
             return (false, "Invalid signature");
 
+        if (_walletService.GetAdress(tx.SenderPublicKey) != tx.From) 
+            return (false, "Sender address does not match public key");
+
         return (true, string.Empty);
     }
 }
