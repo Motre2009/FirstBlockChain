@@ -3,8 +3,10 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Threading.Tasks;
+using System.Text.Json;
 
 namespace FirstBlockChain.Services;
 
@@ -17,6 +19,7 @@ public class BlockChain
     private readonly BalanceService _balanceService;
     public Mempool Mempool { get; private set; } = new Mempool();
 
+    public string FilePath { get; set; }
     public int Difficulty { get; set; }
     public readonly double _targetBlockTime = 5;
     public readonly int _adjustmentInterval = 5;
@@ -34,6 +37,47 @@ public class BlockChain
         CreateGenesisBlock();
     }
 
+    public void SaveToFile()
+    {
+        if (string.IsNullOrWhiteSpace(FilePath)) return;
+        try
+        {
+            var json = JsonSerializer.Serialize(Chain);
+            var tempPath = FilePath + ".tmp";
+            File.WriteAllText(tempPath, json);
+            File.Move(tempPath, FilePath, true);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Could not save blockchain: {ex.Message}");
+        }
+    }
+
+    public bool LoadFromFile()
+    {
+        if (string.IsNullOrWhiteSpace(FilePath) || !File.Exists(FilePath)) return false;
+        try
+        {
+            var json = File.ReadAllText(FilePath);
+            var loaded = JsonSerializer.Deserialize<List<Block>>(json);
+
+            if (loaded == null || loaded.Count == 0) return false;
+            if (loaded[0].Hash != Chain[0].Hash) return false;
+            if (!IsChainValid(loaded)) return false;
+
+            Chain = loaded;
+            Difficulty = Chain.Last().Difficulty;
+            if (Chain.Last().Index % _adjustmentInterval == 0)
+                AdjustDifficulty();
+
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     private void CreateGenesisBlock()
     {
         var genesisBlock = new Block
@@ -41,14 +85,14 @@ public class BlockChain
             Index = 0,
             Transactions = new List<Transaction>(),
             PreviousHash = "0",
-            Timestamp = DateTime.UtcNow
+            Timestamp = DateTime.Parse("01.01.2023 00:00:00")
         };
         genesisBlock.MerkleRoot = _hashingService.ComputeMerkleRoot(genesisBlock.Transactions);
         _miningService.MineBlock(genesisBlock, Difficulty);
         Chain.Add(genesisBlock);
     }
 
-    public bool MinePending(string minerAddress)
+    public (Block data, bool success) MinePending(string minerAddress)
     {
         var batchTransactions = Mempool.Peek(MaxTransactionsPerBlock - 1);
         var transactionCopy = new List<Transaction>(batchTransactions);
@@ -66,7 +110,7 @@ public class BlockChain
 
         if (!ValidateBlockTransactions(newBlock, Chain))
         {
-            return false;
+            return (null, false);
         }
 
         newBlock.MerkleRoot = _hashingService.ComputeMerkleRoot(newBlock.Transactions);
@@ -79,6 +123,24 @@ public class BlockChain
             AdjustDifficulty();
         }
 
+        SaveToFile();
+        return (newBlock, true);
+    }
+
+    public bool TryAddBlock(Block block)
+    {
+        if (block == null || block.Difficulty != Difficulty) return false;
+
+        var candidate = new List<Block>(Chain) { block };
+        if (!IsChainValid(candidate)) return false;
+
+        Chain.Add(block);
+        Mempool.RemoveTransactions(block.Transactions);
+
+        if (block.Index % _adjustmentInterval == 0)
+            AdjustDifficulty();
+
+        SaveToFile();
         return true;
     }
 
@@ -96,7 +158,7 @@ public class BlockChain
         if (!_balanceService.HasSufficientBalance(transaction.From, transaction.Amount, Chain, Mempool.transactionsPending.ToList()))
         {
             Console.WriteLine($"Insufficient balance for transaction: {transaction.ToRawString()}");
-            throw new ArgumentException($"Insufficient balance for transaction: {transaction.ToRawString}");
+            throw new ArgumentException($"Insufficient balance for transaction: {transaction.ToRawString()}");
         }
         var result = Mempool.AddTransactionToMempool(transaction);
         if (!result.isSuccess)
@@ -124,12 +186,36 @@ public class BlockChain
         }
     }
 
-    public bool IsChainValid()
+    public bool TryReplaceChain(List<Block> newChain) 
     {
-        for (int i = 1; i < Chain.Count; i++)
+        if (newChain.Count <= Chain.Count) 
+            return false;
+        if (!IsChainValid(newChain)) 
+            return false;
+        if (newChain.Sum(c => c.Difficulty) < Chain.Sum(c => c.Difficulty))
+            return false;
+        var oldPending = Mempool.transactionsPending.ToList();
+        Chain = new List<Block>(newChain);
+        Difficulty = Chain.Last().Difficulty;
+        Mempool.RemoveTransactions(Mempool.transactionsPending.ToList());
+        foreach (var tx in oldPending) 
         {
-            var currentBlock = Chain[i];
-            var previousBlock = Chain[i - 1];
+            try
+            {
+                AddTransaction(tx);
+            }
+            catch (Exception) { }
+        }
+        SaveToFile();
+        return true;
+    }
+
+    public bool IsChainValid(List<Block> chain)
+    {
+        for (int i = 1; i < chain.Count; i++)
+        {
+            var currentBlock = chain[i];
+            var previousBlock = chain[i - 1];
 
             if (currentBlock.Index == 0) 
                 continue;
@@ -146,7 +232,7 @@ public class BlockChain
             if (i == 0)
                 if (currentBlock.Transactions.Count != 0 || currentBlock.Difficulty != 1 )
                     return false;
-            if (!ValidateBlockTransactions(currentBlock, Chain.Take(i).ToList()))
+            if (!ValidateBlockTransactions(currentBlock, chain.Take(i).ToList()))
                 return false;
         }
         return true;

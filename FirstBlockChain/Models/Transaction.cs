@@ -17,6 +17,7 @@ public class Transaction
     public bool IsCoinbase { get; set; }
     public DateTime TimeStamp { get; set; }
 
+    public Transaction() { }
     public Transaction(string from, string to, decimal amount)
     {
         Id = Guid.NewGuid().ToString();
