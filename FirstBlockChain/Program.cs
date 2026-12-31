@@ -254,6 +254,92 @@ internal class Program
         Console.WriteLine($"Reason: {reason}");
     }
 
+    private static void RunAddBlockCase(
+        string title,
+        BlockChain chain,
+        List<Transaction> transactions,
+        string minerAddress)
+    {
+        Console.WriteLine();
+        Console.WriteLine($"--- {title} ---");
+
+        var blocksBefore = chain.GetChainSnapshot().Count;
+        var pendingBefore = chain.GetMempoolSnapshot().Count;
+        var result = chain.AddBlock(transactions, minerAddress);
+        var blocksAfter = chain.GetChainSnapshot().Count;
+        var pendingAfter = chain.GetMempoolSnapshot().Count;
+
+        Console.WriteLine($"Success: {result.success}");
+        Console.WriteLine($"Reason: {(string.IsNullOrEmpty(result.reason) ? "(none)" : result.reason)}");
+        Console.WriteLine($"Blocks before: {blocksBefore}, after: {blocksAfter}");
+        Console.WriteLine($"Mining started: {(result.success ? "yes" : "no")}");
+
+        if (result.block != null)
+        {
+            var coinbaseCount = result.block.Transactions.Count(t => t.IsCoinbase);
+            Console.WriteLine($"Block #{result.block.Index}: {result.block.Transactions.Count} transactions ({coinbaseCount} coinbase + {result.block.Transactions.Count - coinbaseCount} user)");
+        }
+
+        Console.WriteLine($"Mempool before: {pendingBefore}, after: {pendingAfter}");
+    }
+
+    private static void RunSafeBlockCreationDemo()
+    {
+        Console.WriteLine("========== SAFE BLOCK CREATION DEMO ==========");
+
+        var demoChain = new BlockChain(1);
+        var transactionService = new TransactionService();
+        var walletService = new WalletService();
+        var balanceService = new BalanceService();
+        var alice = walletService.CreateWallet("Alice");
+        var bob = walletService.CreateWallet("Bob");
+
+        Console.WriteLine("Setup: mining a reward for Alice...");
+        if (!demoChain.MinePending(alice.Address).success)
+        {
+            Console.WriteLine("Could not fund Alice.");
+            return;
+        }
+
+        var confirmedTransaction = transactionService.CreateTransaction(alice, bob.Address, 1);
+        demoChain.AddTransaction(confirmedTransaction);
+        Console.WriteLine("Setup: confirming one transaction...");
+        if (!demoChain.MinePending("SetupMiner").success)
+        {
+            Console.WriteLine("Could not confirm the setup transaction.");
+            return;
+        }
+
+        Console.WriteLine($"Setup complete: blocks = {demoChain.GetChainSnapshot().Count}, Alice balance = {balanceService.GetBalance(alice.Address, demoChain.GetChainSnapshot())}");
+        Console.WriteLine($"Confirmed transaction Id: {confirmedTransaction.Id}");
+
+        var pendingTransactions = new List<Transaction>();
+        for (int i = 0; i < 5; i++)
+        {
+            var transaction = transactionService.CreateTransaction(alice, bob.Address, 1);
+            demoChain.AddTransaction(transaction);
+            pendingTransactions.Add(transaction);
+        }
+        Console.WriteLine($"Pending transactions in mempool: {demoChain.GetMempoolSnapshot().Count}");
+
+        var invalidTransaction = transactionService.CreateTransaction(alice, bob.Address, 2);
+        invalidTransaction.Amount = 3;
+        var invalidList = pendingTransactions.Take(4).ToList();
+        invalidList.Add(invalidTransaction);
+        RunAddBlockCase("5 transactions with one invalid signature", demoChain, invalidList, bob.Address);
+
+        var duplicateList = pendingTransactions.Take(4).ToList();
+        duplicateList.Add(pendingTransactions[0]);
+        RunAddBlockCase("Duplicate transaction Id inside the block", demoChain, duplicateList, bob.Address);
+
+        var confirmedList = new List<Transaction> { confirmedTransaction };
+        confirmedList.AddRange(pendingTransactions.Take(4));
+        RunAddBlockCase("Transaction already confirmed in the blockchain", demoChain, confirmedList, bob.Address);
+
+        RunAddBlockCase("Valid block with 5 transactions plus coinbase reward", demoChain, pendingTransactions.ToList(), bob.Address);
+        Console.WriteLine($"Chain valid: {demoChain.IsValid()}");
+    }
+
     private static void RunBlockchainSecurityDemo()
     {
         Console.WriteLine("========== BLOCKCHAIN SECURITY DEMO ==========");
@@ -440,7 +526,8 @@ internal class Program
             Console.WriteLine("13. Blockchain state");
             Console.WriteLine("14. Compare mining performance");
             Console.WriteLine("15. Blockchain security demo");
-            Console.WriteLine("16. Exit");
+            Console.WriteLine("16. Safe block creation demo");
+            Console.WriteLine("17. Exit");
         }
 
         Task? miningTask = null;
@@ -483,7 +570,7 @@ internal class Program
         var enter = Console.ReadLine();
 
         
-        while (enter != "16")
+        while (enter != "17")
         {
             switch (enter)
             {
@@ -668,6 +755,9 @@ internal class Program
                     }
                 case "15":
                     RunBlockchainSecurityDemo();
+                    break;
+                case "16":
+                    RunSafeBlockCreationDemo();
                     break;
                 default:
                     Console.WriteLine("Invalid option. Please try again.");

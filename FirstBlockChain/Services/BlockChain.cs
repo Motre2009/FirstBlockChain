@@ -26,7 +26,7 @@ public class BlockChain
     public readonly double _targetBlockTime = 5;
     public readonly int _adjustmentInterval = 3;
     private readonly int _maxDifficulty;
-    public int MaxTransactionsPerBlock { get; private set; } = 5;
+    public int MaxTransactionsPerBlock { get; private set; } = 6;
     private readonly decimal minerReward = 30;
     private CancellationTokenSource? _activeMiningCts;
 
@@ -100,38 +100,61 @@ public class BlockChain
 
     public (Block data, bool success) MinePending(string minerAddress)
     {
-        var batchTransactions = Mempool.Peek(MaxTransactionsPerBlock - 1);
-        var transactionCopy = new List<Transaction>(batchTransactions);
-        var coinbaseTransaction = Transaction.CreateCoinbaseTransaction(minerAddress, minerReward);
-        transactionCopy.Insert(0, coinbaseTransaction);
-
-        var previousBlock = Chain[Chain.Count - 1];
-        var newBlock = new Block
+        lock (this)
         {
-            Index = previousBlock.Index + 1,
-            Author = minerAddress,
-            Transactions = transactionCopy,
-            PreviousHash = previousBlock.Hash,
-            Timestamp = DateTime.UtcNow
-        };
-
-        if (!ValidateBlockTransactions(newBlock, Chain))
-        {
-            return (null, false);
+            var batchTransactions = Mempool.Peek(MaxTransactionsPerBlock - 1);
+            var result = AddBlock(batchTransactions, minerAddress);
+            return (result.block!, result.success);
         }
+    }
 
-        newBlock.MerkleRoot = _hashingService.ComputeMerkleRoot(newBlock.Transactions);
-        _miningService.MineBlock(newBlock, Difficulty);
-        Chain.Add(newBlock);
-        Mempool.RemoveTransactions(batchTransactions);
-
-        if (newBlock.Index % _adjustmentInterval == 0)
+    public (bool success, string reason, Block? block) AddBlock(List<Transaction> transactions, string minerAddress)
+    {
+        lock (this)
         {
-            AdjustDifficulty();
-        }
+            if (transactions == null)
+                return (false, "Transaction list cannot be null.", null);
 
-        SaveToFile();
-        return (newBlock, true);
+            var transactionCopy = new List<Transaction>(transactions);
+            var validation = ValidateUserTransactions(transactionCopy, Chain);
+            if (!validation.isValid)
+                return (false, validation.reason, null);
+
+            if (string.IsNullOrWhiteSpace(minerAddress))
+                return (false, "Miner address is required.", null);
+
+            var coinbaseTransaction = Transaction.CreateCoinbaseTransaction(minerAddress, minerReward);
+            transactionCopy.Insert(0, coinbaseTransaction);
+
+            var previousBlock = Chain[Chain.Count - 1];
+            var newBlock = new Block
+            {
+                Index = previousBlock.Index + 1,
+                Author = minerAddress,
+                Transactions = transactionCopy,
+                PreviousHash = previousBlock.Hash,
+                Timestamp = DateTime.UtcNow
+            };
+
+            newBlock.MerkleRoot = _hashingService.ComputeMerkleRoot(newBlock.Transactions);
+            _activeMiningCts?.Cancel();
+            _miningService.MineBlock(newBlock, Difficulty);
+
+            var minedValidation = ValidateBlockTransactionsDetailed(newBlock, Chain);
+            if (!minedValidation.isValid)
+                return (false, minedValidation.reason, null);
+
+            Chain.Add(newBlock);
+            Mempool.RemoveTransactions(transactionCopy.Skip(1).ToList());
+
+            if (newBlock.Index % _adjustmentInterval == 0)
+            {
+                AdjustDifficulty();
+            }
+
+            SaveToFile();
+            return (true, string.Empty, newBlock);
+        }
     }
 
     public async Task<(Block? data, bool success, string message)> MinePendingAsync(string minerAddress, bool useParallel = false, CancellationToken cancellationToken = default)
@@ -166,8 +189,9 @@ public class BlockChain
                 Timestamp = DateTime.UtcNow
             };
 
-            if (!ValidateBlockTransactions(newBlock, Chain))
-                return (null, false, "Block transactions are invalid.");
+            var blockValidation = ValidateBlockTransactionsDetailed(newBlock, Chain);
+            if (!blockValidation.isValid)
+                return (null, false, blockValidation.reason);
 
             newBlock.MerkleRoot = _hashingService.ComputeMerkleRoot(newBlock.Transactions);
             miningCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -195,10 +219,11 @@ public class BlockChain
                 if (Chain.Count != startingCount || !ReferenceEquals(Chain[Chain.Count - 1], startingTip))
                     return (null, false, "Blockchain changed during mining; the result was discarded.");
 
+                var minedValidation = ValidateBlockTransactionsDetailed(mined, Chain);
                 if (mined.Index != startingTip.Index + 1 ||
                     mined.PreviousHash != startingTip.Hash ||
                     mined.DifficultyAtMining != difficulty ||
-                    !ValidateBlockTransactions(mined, Chain))
+                    !minedValidation.isValid)
                 {
                     return (null, false, "Mined block is not valid for the current blockchain.");
                 }
@@ -473,35 +498,129 @@ public class BlockChain
 
     public bool ValidateBlockTransactions(Block block, List<Block> chainHistory)
     {
-        if (block.Transactions == null || block.Transactions.Count > MaxTransactionsPerBlock || block.Transactions.Count == 0)
+        return ValidateBlockTransactionsDetailed(block, chainHistory).isValid;
+    }
+
+    private (bool isValid, string reason) ValidateBlockTransactionsDetailed(Block? block, List<Block>? chainHistory)
+    {
+        if (block == null)
+            return (false, "Block cannot be null.");
+
+        if (chainHistory == null)
+            return (false, "Blockchain history cannot be null.");
+
+        if (block.Transactions == null)
+            return (false, "Block transactions cannot be null.");
+
+        var transactions = block.Transactions;
+        if (transactions.Count == 0)
+            return (false, "Block must contain a coinbase reward transaction.");
+
+        if (transactions.Count > MaxTransactionsPerBlock)
+            return (false, $"Block can contain at most {MaxTransactionsPerBlock} transactions including the coinbase reward.");
+
+        var seenIds = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < transactions.Count; i++)
         {
-            return false;
+            var tx = transactions[i];
+            if (tx == null)
+                return (false, $"Transaction #{i + 1} in the block is null.");
+
+            if (string.IsNullOrWhiteSpace(tx.Id))
+                return (false, $"Transaction #{i + 1} in the block has an empty Id.");
+
+            if (seenIds.TryGetValue(tx.Id, out var firstPosition))
+            {
+                return (false, $"Duplicate transaction Id '{tx.Id}' inside the block at positions {firstPosition} and {i + 1}.");
+            }
+
+            seenIds.Add(tx.Id, i + 1);
         }
 
-        var rewardTransaction = block.Transactions.FirstOrDefault();
-        if (rewardTransaction == null ||
-            !rewardTransaction.IsCoinbase ||
+        var rewardTransaction = transactions[0];
+        if (!rewardTransaction.IsCoinbase ||
             rewardTransaction.Amount != minerReward ||
             rewardTransaction.From != "Coinbase" ||
             string.IsNullOrWhiteSpace(rewardTransaction.To))
         {
-            return false;
+            return (false, "Invalid coinbase reward transaction.");
         }
 
-        var ids = chainHistory.SelectMany(b => b.Transactions).Select(t => t.Id).ToHashSet();
+        var userTransactions = transactions.Skip(1).ToList();
+        return ValidateUserTransactions(userTransactions, chainHistory);
+    }
+
+    private (bool isValid, string reason) ValidateUserTransactions(List<Transaction> transactions, List<Block> chainHistory)
+    {
+        if (transactions == null)
+            return (false, "Transaction list cannot be null.");
+
+        int maxUserTransactions = MaxTransactionsPerBlock - 1;
+        if (transactions.Count > maxUserTransactions)
+        {
+            return (false, $"Block can contain at most {maxUserTransactions} user transactions plus the coinbase reward (MaxTransactionsPerBlock = {MaxTransactionsPerBlock}).");
+        }
+
+        var confirmedAtBlock = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var historicBlock in chainHistory)
+        {
+            if (historicBlock?.Transactions == null) continue;
+
+            foreach (var confirmedTransaction in historicBlock.Transactions)
+            {
+                if (confirmedTransaction?.Id != null && !confirmedAtBlock.ContainsKey(confirmedTransaction.Id))
+                    confirmedAtBlock[confirmedTransaction.Id] = historicBlock.Index;
+            }
+        }
+
+        var seenIds = new Dictionary<string, int>(StringComparer.Ordinal);
         var accepted = new List<Transaction>();
 
-        foreach (var tx in block.Transactions)
+        for (int i = 0; i < transactions.Count; i++)
         {
-            if (tx == rewardTransaction) continue;
-            if (tx.IsCoinbase || ids.Contains(tx.Id)) return false;
+            var tx = transactions[i];
+            if (tx == null)
+                return (false, $"Transaction #{i + 1} is null.");
 
-            var validateResult = _transactionService.ValidateTransaction(tx);
-            if (!validateResult.isValid) return false;
-            if (!_balanceService.HasSufficientBalance(tx.From, tx.Amount, chainHistory, accepted)) return false;
+            if (tx.IsCoinbase || tx.From == "Coinbase")
+                return (false, $"Transaction #{i + 1} is a coinbase transaction and is not allowed in the transaction list.");
 
+            if (string.IsNullOrWhiteSpace(tx.Id))
+                return (false, $"Transaction #{i + 1} has an empty Id.");
+
+            if (seenIds.TryGetValue(tx.Id, out var firstPosition))
+            {
+                return (false, $"Duplicate transaction Id '{tx.Id}' in the block at positions {firstPosition} and {i + 1}.");
+            }
+
+            if (confirmedAtBlock.TryGetValue(tx.Id, out var confirmedBlockIndex))
+                return (false, $"Transaction Id '{tx.Id}' is already confirmed in block #{confirmedBlockIndex}.");
+
+            (bool isValid, string errorMessage) validateResult;
+            try
+            {
+                validateResult = _transactionService.ValidateTransaction(tx);
+            }
+            catch (Exception ex)
+            {
+                var error = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
+                return (false, $"Transaction #{i + 1} (Id '{tx.Id}') has invalid data: {error}.");
+            }
+
+            if (!validateResult.isValid)
+                return (false, $"Transaction #{i + 1} (Id '{tx.Id}') is invalid: {validateResult.errorMessage}.");
+
+            if (!_balanceService.HasSufficientBalance(tx.From, tx.Amount, chainHistory, accepted))
+            {
+                var available = _balanceService.GetBalance(tx.From, chainHistory)
+                    - accepted.Where(t => t.From == tx.From).Sum(t => t.Amount);
+                return (false, $"Insufficient balance for transaction #{i + 1} (Id '{tx.Id}'): {tx.From} has {available} available, but {tx.Amount} is required.");
+            }
+
+            seenIds.Add(tx.Id, i + 1);
             accepted.Add(tx);
         }
-        return true;
+
+        return (true, string.Empty);
     }
 }
