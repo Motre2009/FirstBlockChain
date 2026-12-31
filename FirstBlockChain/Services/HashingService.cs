@@ -23,7 +23,7 @@ public class HashingService
 
     public string ComputeHashBlock(Block block) 
     {
-        string blockData = $"{block.Index}{block.Author}{block.Timestamp:O}{block.MerkleRoot}{block.PreviousHash}{block.Nonce}{block.Difficulty}";
+        string blockData = $"{block.Index}{block.Author}{block.Timestamp:O}{block.MerkleRoot}{block.PreviousHash}{block.Nonce}{block.Data}{block.DifficultyAtMining}";
         return ComputeHash(blockData);
     }
 

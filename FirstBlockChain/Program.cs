@@ -239,6 +239,68 @@ internal class Program
         }
     }
 
+    private static void PrintInvalidBlock(BlockChain chain)
+    {
+        var (block, reason) = chain.FindFirstInvalidBlock();
+        if (reason == null)
+        {
+            Console.WriteLine("First invalid block: none");
+            return;
+        }
+
+        Console.WriteLine(block != null
+            ? $"First invalid block: #{block.Index}"
+            : "First invalid block: not available");
+        Console.WriteLine($"Reason: {reason}");
+    }
+
+    private static void RunBlockchainSecurityDemo()
+    {
+        Console.WriteLine("========== BLOCKCHAIN SECURITY DEMO ==========");
+        var demoChain = new BlockChain(2, 5);
+        while (demoChain.Chain.Count < 8)
+        {
+            if (!demoChain.MinePending("DemoMiner").success)
+            {
+                Console.WriteLine("Could not build the demo chain.");
+                return;
+            }
+        }
+
+        Console.WriteLine($"Demo blocks: {demoChain.Chain.Count}");
+        Console.WriteLine($"Chain valid before tampering: {demoChain.IsValid()}");
+        Console.WriteLine();
+        Console.WriteLine("--- Difficulty history ---");
+        demoChain.PrintDifficultyHistory();
+
+        const int tamperedIndex = 2;
+        var tamperedBlock = demoChain.Chain[tamperedIndex];
+        var oldData = string.IsNullOrEmpty(tamperedBlock.Data) ? "(empty)" : tamperedBlock.Data;
+
+        Console.WriteLine();
+        Console.WriteLine($"--- Change Data in block #{tamperedIndex} ---");
+        Console.WriteLine($"Old Data: {oldData}");
+        tamperedBlock.Data = "Tampered data: payment redirected to attacker";
+        Console.WriteLine($"New Data: {tamperedBlock.Data}");
+        PrintInvalidBlock(demoChain);
+        Console.WriteLine($"IsValid: {demoChain.IsValid()}");
+
+        Console.WriteLine();
+        Console.WriteLine($"--- Recalculate only Hash of block #{tamperedIndex} ---");
+        tamperedBlock.Hash = demoChain._hashingService.ComputeHashBlock(tamperedBlock);
+        Console.WriteLine($"New Hash: {tamperedBlock.Hash}");
+        Console.WriteLine($"DifficultyAtMining: {tamperedBlock.DifficultyAtMining}, Nonce: {tamperedBlock.Nonce}");
+        PrintInvalidBlock(demoChain);
+        Console.WriteLine($"IsValid: {demoChain.IsValid()}");
+
+        Console.WriteLine();
+        Console.WriteLine($"--- RepairChain({tamperedIndex}) ---");
+        var repair = demoChain.RepairChain(tamperedIndex);
+        PrintInvalidBlock(demoChain);
+        Console.WriteLine($"IsValid: {demoChain.IsValid()}");
+        Console.WriteLine($"Chain valid after repair: {repair.IsValid}");
+    }
+
     private static Block CreateBenchmarkBlock(int difficulty)
     {
         return new Block
@@ -249,7 +311,7 @@ internal class Program
             Transactions = new List<Transaction>(),
             PreviousHash = new string('0', 64),
             MerkleRoot = new string('a', 64),
-            Difficulty = difficulty,
+            DifficultyAtMining = difficulty,
             Nonce = 0
         };
     }
@@ -377,7 +439,8 @@ internal class Program
             Console.WriteLine("12. Show peers");
             Console.WriteLine("13. Blockchain state");
             Console.WriteLine("14. Compare mining performance");
-            Console.WriteLine("15. Exit");
+            Console.WriteLine("15. Blockchain security demo");
+            Console.WriteLine("16. Exit");
         }
 
         Task? miningTask = null;
@@ -420,7 +483,7 @@ internal class Program
         var enter = Console.ReadLine();
 
         
-        while (enter != "15")
+        while (enter != "16")
         {
             switch (enter)
             {
@@ -603,6 +666,9 @@ internal class Program
                         await RunMiningBenchmarkAsync();
                         break;
                     }
+                case "15":
+                    RunBlockchainSecurityDemo();
+                    break;
                 default:
                     Console.WriteLine("Invalid option. Please try again.");
                     break;

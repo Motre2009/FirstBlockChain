@@ -2,6 +2,8 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Net.Http.Headers;
 using System.Text;
@@ -22,12 +24,13 @@ public class BlockChain
     public string FilePath { get; set; }
     public int Difficulty { get; set; }
     public readonly double _targetBlockTime = 5;
-    public readonly int _adjustmentInterval = 5;
+    public readonly int _adjustmentInterval = 3;
+    private readonly int _maxDifficulty;
     public int MaxTransactionsPerBlock { get; private set; } = 5;
     private readonly decimal minerReward = 30;
     private CancellationTokenSource? _activeMiningCts;
 
-    public BlockChain(int difficulty)
+    public BlockChain(int difficulty, int maxDifficulty = int.MaxValue)
     {
         _miningService = new MiningService();
         _hashingService = new HashingService();
@@ -35,6 +38,7 @@ public class BlockChain
         _balanceService = new BalanceService();
         Chain = new List<Block>();
         Difficulty = difficulty;
+        _maxDifficulty = Math.Max(1, maxDifficulty);
         CreateGenesisBlock();
     }
 
@@ -67,7 +71,7 @@ public class BlockChain
             if (!IsChainValid(loaded)) return false;
 
             Chain = loaded;
-            Difficulty = Chain.Last().Difficulty;
+            Difficulty = Chain.Last().DifficultyAtMining;
             if (Chain.Last().Index % _adjustmentInterval == 0)
                 AdjustDifficulty();
 
@@ -193,7 +197,7 @@ public class BlockChain
 
                 if (mined.Index != startingTip.Index + 1 ||
                     mined.PreviousHash != startingTip.Hash ||
-                    mined.Difficulty != difficulty ||
+                    mined.DifficultyAtMining != difficulty ||
                     !ValidateBlockTransactions(mined, Chain))
                 {
                     return (null, false, "Mined block is not valid for the current blockchain.");
@@ -241,7 +245,7 @@ public class BlockChain
     {
         lock (this)
         {
-            if (block == null || block.Difficulty != Difficulty) return false;
+            if (block == null || block.DifficultyAtMining != Difficulty) return false;
 
             var candidate = new List<Block>(Chain) { block };
             if (!IsChainValid(candidate)) return false;
@@ -293,7 +297,7 @@ public class BlockChain
 
         if (avgMiningTime < _targetBlockTime)
         {
-            Difficulty++;
+            Difficulty = Math.Min(_maxDifficulty, Difficulty + 1);
             Console.WriteLine($"Difficulty increased to {Difficulty}");
         }
         else if (avgMiningTime > _targetBlockTime)
@@ -311,11 +315,11 @@ public class BlockChain
                 return false;
             if (!IsChainValid(newChain)) 
                 return false;
-            if (newChain.Sum(c => c.Difficulty) < Chain.Sum(c => c.Difficulty))
+            if (newChain.Sum(c => c.DifficultyAtMining) < Chain.Sum(c => c.DifficultyAtMining))
                 return false;
             var oldPending = Mempool.transactionsPending.ToList();
             Chain = new List<Block>(newChain);
-            Difficulty = Chain.Last().Difficulty;
+            Difficulty = Chain.Last().DifficultyAtMining;
             Mempool.RemoveTransactions(Mempool.transactionsPending.ToList());
             _activeMiningCts?.Cancel();
             foreach (var tx in oldPending) 
@@ -331,32 +335,140 @@ public class BlockChain
         }
     }
 
+    public bool IsValid()
+    {
+        lock (this)
+        {
+            return IsChainValid(Chain);
+        }
+    }
+
     public bool IsChainValid(List<Block> chain)
     {
-        for (int i = 1; i < chain.Count; i++)
+        return FindFirstInvalidBlock(chain).reason == null;
+    }
+
+    public (Block? block, string? reason) FindFirstInvalidBlock()
+    {
+        lock (this)
+        {
+            return FindFirstInvalidBlock(Chain);
+        }
+    }
+
+    private (Block? block, string? reason) FindFirstInvalidBlock(IReadOnlyList<Block>? chain)
+    {
+        if (chain == null || chain.Count == 0)
+            return (null, "Chain is empty");
+
+        for (int i = 0; i < chain.Count; i++)
         {
             var currentBlock = chain[i];
-            var previousBlock = chain[i - 1];
+            if (currentBlock == null)
+                return (null, $"Block at position {i} is null");
 
-            if (currentBlock.Index == 0) 
-                continue;
-            if (currentBlock.Hash != _hashingService.ComputeHashBlock(currentBlock)) 
-                return false;
-            if (currentBlock.PreviousHash != previousBlock.Hash)
-                return false;
-            if (!currentBlock.Hash.StartsWith(new string('0', currentBlock.Difficulty))) 
-                return false;
-            var computedMerkleRoot = _hashingService.ComputeMerkleRoot(currentBlock.Transactions);
-            if (currentBlock.MerkleRoot != computedMerkleRoot)
-                return false;
+            if (currentBlock.Hash != _hashingService.ComputeHashBlock(currentBlock))
+                return (currentBlock, "Invalid hash");
 
             if (i == 0)
-                if (currentBlock.Transactions.Count != 0 || currentBlock.Difficulty != 1 )
-                    return false;
-            if (!ValidateBlockTransactions(currentBlock, chain.Take(i).ToList()))
-                return false;
+            {
+                if (currentBlock.PreviousHash != "0")
+                    return (currentBlock, "Invalid previous hash");
+            }
+            else if (currentBlock.PreviousHash != chain[i - 1].Hash)
+            {
+                return (currentBlock, "Invalid previous hash");
+            }
+
+            if (!MeetsProofOfWork(currentBlock))
+                return (currentBlock, "Proof of Work does not meet DifficultyAtMining");
+
+            var computedMerkleRoot = _hashingService.ComputeMerkleRoot(currentBlock.Transactions);
+            if (currentBlock.MerkleRoot != computedMerkleRoot)
+                return (currentBlock, "Invalid transactions");
+
+            if (i == 0)
+            {
+                if (currentBlock.Transactions == null || currentBlock.Transactions.Count != 0)
+                    return (currentBlock, "Invalid transactions");
+            }
+            else if (!ValidateBlockTransactions(currentBlock, chain.Take(i).ToList()))
+            {
+                return (currentBlock, "Invalid transactions");
+            }
         }
-        return true;
+
+        return (null, null);
+    }
+
+    private static bool MeetsProofOfWork(Block block)
+    {
+        if (block.DifficultyAtMining < 0 || block.DifficultyAtMining > 64 || string.IsNullOrEmpty(block.Hash))
+            return false;
+
+        var target = new string('0', block.DifficultyAtMining);
+        return block.Hash.StartsWith(target, StringComparison.Ordinal);
+    }
+
+    public void PrintDifficultyHistory()
+    {
+        var snapshot = GetChainSnapshot();
+        Console.WriteLine("Index | DifficultyAtMining | Attempts | MiningDuration");
+        Console.WriteLine("------+--------------------+----------+---------------");
+
+        foreach (var block in snapshot)
+        {
+            var duration = block.MiningDuration.ToString("F4", CultureInfo.InvariantCulture);
+            Console.WriteLine($"{block.Index,5} | {block.DifficultyAtMining,18} | {block.Attempts,8} | {duration,13}");
+        }
+    }
+
+    public (int ReminedBlocks, long TotalAttempts, double ElapsedSeconds, bool IsValid) RepairChain(int startIndex)
+    {
+        lock (this)
+        {
+            if (startIndex < 1)
+                throw new ArgumentOutOfRangeException(nameof(startIndex), "The genesis block is not repaired.");
+            if (startIndex >= Chain.Count)
+                throw new ArgumentOutOfRangeException(nameof(startIndex), "Start index is outside the blockchain.");
+
+            var prefix = Chain.Take(startIndex).ToList();
+            if (!IsChainValid(prefix))
+                throw new InvalidOperationException("Cannot repair the chain because an earlier block is invalid.");
+
+            _activeMiningCts?.Cancel();
+
+            var stopwatch = Stopwatch.StartNew();
+            int reminedBlocks = 0;
+            long totalAttempts = 0;
+
+            for (int i = startIndex; i < Chain.Count; i++)
+            {
+                var block = Chain[i];
+                if (block == null)
+                    throw new InvalidOperationException($"Block at position {i} is null and cannot be repaired.");
+
+                block.PreviousHash = Chain[i - 1].Hash;
+                block.MerkleRoot = _hashingService.ComputeMerkleRoot(block.Transactions);
+                block.Nonce = 0;
+                _miningService.MineBlock(block, block.DifficultyAtMining);
+
+                totalAttempts += block.Attempts;
+                reminedBlocks++;
+            }
+
+            stopwatch.Stop();
+            double elapsedSeconds = stopwatch.Elapsed.TotalSeconds;
+            bool isValid = IsChainValid(Chain);
+
+            Console.WriteLine("Repair completed:");
+            Console.WriteLine($"Remined blocks: {reminedBlocks}");
+            Console.WriteLine($"Total attempts: {totalAttempts}");
+            Console.WriteLine($"Elapsed time: {elapsedSeconds.ToString("F4", CultureInfo.InvariantCulture)} s");
+            Console.WriteLine($"IsValid: {isValid}");
+
+            return (reminedBlocks, totalAttempts, elapsedSeconds, isValid);
+        }
     }
 
     public bool ValidateBlockTransactions(Block block, List<Block> chainHistory)

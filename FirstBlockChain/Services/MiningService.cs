@@ -20,10 +20,12 @@ public class MiningService
     public void MineBlock(Block block, int difficulty)
     {
         string target = new string('0', difficulty);
-        block.Difficulty = difficulty;
+        block.DifficultyAtMining = difficulty;
+        block.Attempts = 0;
         var stopwatch = Stopwatch.StartNew();
         while (true)
         {
+            block.Attempts++;
             block.Hash = _hashingService.ComputeHashBlock(block);
             if (block.Hash.Substring(0, difficulty) == target)
             {
@@ -70,6 +72,7 @@ public class MiningService
         int startNonce = block.Nonce;
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         Block? winner = null;
+        long totalAttempts = 0;
         var stopwatch = Stopwatch.StartNew();
         var tasks = new Task[workers];
 
@@ -79,22 +82,32 @@ public class MiningService
             tasks[i] = Task.Factory.StartNew(() =>
             {
                 var candidate = CloneBlock(block);
-                candidate.Difficulty = difficulty;
+                candidate.DifficultyAtMining = difficulty;
+                candidate.Attempts = 0;
+                long workerAttempts = 0;
 
-                for (long nonce = (long)startNonce + workerIndex; nonce <= int.MaxValue; nonce += workers)
+                try
                 {
-                    if (linkedCts.IsCancellationRequested)
-                        return;
-
-                    candidate.Nonce = (int)nonce;
-                    candidate.Hash = _hashingService.ComputeHashBlock(candidate);
-
-                    if (candidate.Hash.StartsWith(target, StringComparison.Ordinal))
+                    for (long nonce = (long)startNonce + workerIndex; nonce <= int.MaxValue; nonce += workers)
                     {
-                        if (Interlocked.CompareExchange(ref winner, candidate, null) == null)
-                            linkedCts.Cancel();
-                        return;
+                        if (linkedCts.IsCancellationRequested)
+                            return;
+
+                        workerAttempts++;
+                        candidate.Nonce = (int)nonce;
+                        candidate.Hash = _hashingService.ComputeHashBlock(candidate);
+
+                        if (candidate.Hash.StartsWith(target, StringComparison.Ordinal))
+                        {
+                            if (Interlocked.CompareExchange(ref winner, candidate, null) == null)
+                                linkedCts.Cancel();
+                            return;
+                        }
                     }
+                }
+                finally
+                {
+                    Interlocked.Add(ref totalAttempts, workerAttempts);
                 }
             }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
@@ -121,19 +134,22 @@ public class MiningService
 
         stopwatch.Stop();
         winner.MiningDuration = stopwatch.Elapsed.TotalSeconds;
+        winner.Attempts = totalAttempts;
         return winner;
     }
 
     private Block MineSequentialCore(Block candidate, int difficulty, CancellationToken cancellationToken)
     {
         string target = new string('0', difficulty);
-        candidate.Difficulty = difficulty;
+        candidate.DifficultyAtMining = difficulty;
+        candidate.Attempts = 0;
         var stopwatch = Stopwatch.StartNew();
 
         for (long nonce = candidate.Nonce; nonce <= int.MaxValue; nonce++)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            candidate.Attempts++;
             candidate.Nonce = (int)nonce;
             candidate.Hash = _hashingService.ComputeHashBlock(candidate);
 
@@ -156,12 +172,14 @@ public class MiningService
             Author = source.Author,
             Timestamp = source.Timestamp,
             Transactions = new List<Transaction>(source.Transactions ?? new List<Transaction>()),
+            Data = source.Data,
             Hash = source.Hash,
-            Difficulty = source.Difficulty,
+            DifficultyAtMining = source.DifficultyAtMining,
             PreviousHash = source.PreviousHash,
             Nonce = source.Nonce,
             MerkleRoot = source.MerkleRoot,
-            MiningDuration = source.MiningDuration
+            MiningDuration = source.MiningDuration,
+            Attempts = source.Attempts
         };
     }
 

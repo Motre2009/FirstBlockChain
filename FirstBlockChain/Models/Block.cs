@@ -12,11 +12,13 @@ public class Block
     public string Author { get; set; } = "";
     public DateTime Timestamp { get; set; }
     public List<Transaction> Transactions { get; set; }
+    public string Data { get; set; } = "";
     public string Hash { get; set; }
-    public int Difficulty { get; set; }
+    public int DifficultyAtMining { get; set; }
     public string PreviousHash { get; set; }
     public int Nonce { get; set; }
     public string MerkleRoot { get; set; }
     public double MiningDuration { get; set; }
+    public long Attempts { get; set; }
     }
 
