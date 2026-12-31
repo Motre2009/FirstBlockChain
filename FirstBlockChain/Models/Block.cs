@@ -9,7 +9,7 @@ namespace FirstBlockChain.Models;
 public class Block
 {
     public int Index { get; set; }
-
+    public string Author { get; set; } = "";
     public DateTime Timestamp { get; set; }
     public List<Transaction> Transactions { get; set; }
     public string Hash { get; set; }

@@ -14,6 +14,7 @@ public class DisplayService
         foreach (var block in blockChain.Chain)
         {
             Console.WriteLine($"Index: {block.Index}");
+            Console.WriteLine($"Author: {block.Author}");
             Console.WriteLine($"Timestamp: {block.Timestamp}");
             Console.WriteLine($"Hash: {block.Hash}");
             Console.WriteLine($"Previous Hash: {block.PreviousHash}");

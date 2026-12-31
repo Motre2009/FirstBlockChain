@@ -83,6 +83,7 @@ public class BlockChain
         var genesisBlock = new Block
         {
             Index = 0,
+            Author = "System",
             Transactions = new List<Transaction>(),
             PreviousHash = "0",
             Timestamp = DateTime.Parse("01.01.2023 00:00:00")
@@ -103,6 +104,7 @@ public class BlockChain
         var newBlock = new Block
         {
             Index = previousBlock.Index + 1,
+            Author = minerAddress,
             Transactions = transactionCopy,
             PreviousHash = previousBlock.Hash,
             Timestamp = DateTime.UtcNow
