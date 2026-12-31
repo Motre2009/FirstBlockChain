@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 using System.Globalization;
+using System.Diagnostics;
 
 namespace FirstBlockChain;
 
@@ -238,6 +239,96 @@ internal class Program
         }
     }
 
+    private static Block CreateBenchmarkBlock(int difficulty)
+    {
+        return new Block
+        {
+            Index = 1,
+            Author = "benchmark",
+            Timestamp = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+            Transactions = new List<Transaction>(),
+            PreviousHash = new string('0', 64),
+            MerkleRoot = new string('a', 64),
+            Difficulty = difficulty,
+            Nonce = 0
+        };
+    }
+
+    private static async Task RunMiningBenchmarkAsync()
+    {
+        Console.WriteLine("Benchmark difficulty (1-6):");
+        if (!int.TryParse(Console.ReadLine(), out var difficulty) || difficulty < 1 || difficulty > 6)
+        {
+            Console.WriteLine("Wrong difficulty. Enter a number from 1 to 6.");
+            return;
+        }
+
+        Console.WriteLine("Repetitions (1-20):");
+        if (!int.TryParse(Console.ReadLine(), out var repetitions) || repetitions < 1 || repetitions > 20)
+        {
+            Console.WriteLine("Wrong repetitions count. Enter a number from 1 to 20.");
+            return;
+        }
+
+        var miningService = new MiningService();
+        int workers = Environment.ProcessorCount;
+        int warmupDifficulty = Math.Min(difficulty, 3);
+
+        Console.WriteLine("Warming up...");
+        miningService.MineBlockSequential(CreateBenchmarkBlock(warmupDifficulty), warmupDifficulty);
+        await miningService.MineBlockParallelAsync(CreateBenchmarkBlock(warmupDifficulty), warmupDifficulty, workers);
+
+        var baseBlock = CreateBenchmarkBlock(difficulty);
+        var sequentialTimes = new double[repetitions];
+        var parallelTimes = new double[repetitions];
+        var stopwatch = new Stopwatch();
+
+        for (int i = 0; i < repetitions; i++)
+        {
+            baseBlock.Timestamp = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(i);
+            if (i % 2 == 0)
+            {
+                stopwatch.Restart();
+                miningService.MineBlockSequential(baseBlock, difficulty);
+                stopwatch.Stop();
+                sequentialTimes[i] = stopwatch.Elapsed.TotalSeconds;
+
+                stopwatch.Restart();
+                await miningService.MineBlockParallelAsync(baseBlock, difficulty, workers);
+                stopwatch.Stop();
+                parallelTimes[i] = stopwatch.Elapsed.TotalSeconds;
+            }
+            else
+            {
+                stopwatch.Restart();
+                await miningService.MineBlockParallelAsync(baseBlock, difficulty, workers);
+                stopwatch.Stop();
+                parallelTimes[i] = stopwatch.Elapsed.TotalSeconds;
+
+                stopwatch.Restart();
+                miningService.MineBlockSequential(baseBlock, difficulty);
+                stopwatch.Stop();
+                sequentialTimes[i] = stopwatch.Elapsed.TotalSeconds;
+            }
+        }
+
+        double sequentialAverage = sequentialTimes.Average();
+        double parallelAverage = parallelTimes.Average();
+        double speedup = sequentialAverage / parallelAverage;
+
+        Console.WriteLine("========== MINING BENCHMARK ==========");
+        Console.WriteLine($"Difficulty: {difficulty}, repetitions: {repetitions}, worker threads: {workers}");
+        Console.WriteLine("Sequential times (s): " + string.Join(", ", sequentialTimes.Select(t => t.ToString("F4", CultureInfo.InvariantCulture))));
+        Console.WriteLine("Parallel times (s):   " + string.Join(", ", parallelTimes.Select(t => t.ToString("F4", CultureInfo.InvariantCulture))));
+        Console.WriteLine($"Sequential average: {sequentialAverage.ToString("F4", CultureInfo.InvariantCulture)} s");
+        Console.WriteLine($"Parallel average:   {parallelAverage.ToString("F4", CultureInfo.InvariantCulture)} s");
+        Console.WriteLine($"Speedup: {speedup.ToString("F2", CultureInfo.InvariantCulture)}x");
+        Console.WriteLine(speedup > 1
+            ? $"Acceleration: {(speedup - 1) * 100:F1}%"
+            : "No acceleration on this machine.");
+        Console.WriteLine("======================================");
+    }
+
     static async Task Main(string[] args)
     {
         Console.WriteLine("Enter port:");
@@ -285,14 +376,51 @@ internal class Program
             Console.WriteLine("11. Transaction history");
             Console.WriteLine("12. Show peers");
             Console.WriteLine("13. Blockchain state");
-            Console.WriteLine("14. Exit");
+            Console.WriteLine("14. Compare mining performance");
+            Console.WriteLine("15. Exit");
+        }
+
+        Task? miningTask = null;
+        CancellationTokenSource? activeMiningCts = null;
+
+        async Task MineInBackgroundAsync(string minerAddress)
+        {
+            using var cts = new CancellationTokenSource();
+            activeMiningCts = cts;
+
+            try
+            {
+                var mined = await blockChain.MinePendingAsync(minerAddress, useParallel: true, cancellationToken: cts.Token);
+                if (mined.success && mined.data != null)
+                {
+                    Console.WriteLine($"Block {mined.data.Index} added successfully in {mined.data.MiningDuration:F4} s.");
+                    await p2pService.BroadcastBlock(mined.data);
+                }
+                else
+                {
+                    Console.WriteLine(mined.message);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                Console.WriteLine("Mining cancelled.");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Block not added: {ex.Message}");
+            }
+            finally
+            {
+                if (ReferenceEquals(activeMiningCts, cts))
+                    activeMiningCts = null;
+            }
         }
 
         PrintMenu();
         var enter = Console.ReadLine();
 
         
-        while (enter != "14")
+        while (enter != "15")
         {
             switch (enter)
             {
@@ -323,8 +451,8 @@ internal class Program
                             break;
                         }
 
-                        var confirmedBalance = balanceService.GetBalance(activeWallet.Address, blockChain.Chain);
-                        var spent = blockChain.Mempool.transactionsPending.Where(t => t.From == activeWallet.Address).Sum(t => t.Amount);
+                        var confirmedBalance = balanceService.GetBalance(activeWallet.Address, blockChain.GetChainSnapshot());
+                        var spent = blockChain.GetMempoolSnapshot().Where(t => t.From == activeWallet.Address).Sum(t => t.Amount);
                         if (amount > confirmedBalance - spent)
                         {
                             Console.WriteLine($"Insufficient funds. Available: {confirmedBalance - spent}");
@@ -346,31 +474,22 @@ internal class Program
                     }
                 case "2":
                     {
-                        Console.WriteLine($"Mining block for {activeWallet.Name}...");
-                        try
+                        if (miningTask is { IsCompleted: false })
                         {
-                            var mined = blockChain.MinePending(activeWallet.Address);
-                            if (mined.success)
-                            {
-                                Console.WriteLine($"Block {mined.data.Index} added successfully.");
-                                await p2pService.BroadcastBlock(mined.data);
-                            }
-                            else
-                            {
-                                Console.WriteLine("Block was not mined.");
-                            }
+                            Console.WriteLine("Mining is already in progress.");
+                            break;
                         }
-                        catch (Exception ex)
-                        {
-                            Console.WriteLine($"Block not added: {ex.Message}");
-                        }
+
+                        Console.WriteLine($"Mining block for {activeWallet.Name} in the background...");
+                        miningTask = MineInBackgroundAsync(activeWallet.Address);
+                        Console.WriteLine("The menu remains available while mining.");
                         break;
                     }
                 case "3":
                     displayService.DisplayBlockChain(blockChain);
                     break;
                 case "4":
-                    Console.WriteLine($"Is valid: {blockChain.IsChainValid(blockChain.Chain)}");
+                    Console.WriteLine($"Is valid: {blockChain.IsChainValid(blockChain.GetChainSnapshot())}");
                     break;
                 case "5":
                     Console.WriteLine("Enter wallet name:");
@@ -403,15 +522,15 @@ internal class Program
                     break;
                 case "7":
                     {
-                        var confirmed = balanceService.GetBalance(activeWallet.Address, blockChain.Chain);
-                        var pendingOut = blockChain.Mempool.transactionsPending.Where(t => t.From == activeWallet.Address).Sum(t => t.Amount);
+                        var confirmed = balanceService.GetBalance(activeWallet.Address, blockChain.GetChainSnapshot());
+                        var pendingOut = blockChain.GetMempoolSnapshot().Where(t => t.From == activeWallet.Address).Sum(t => t.Amount);
                         Console.WriteLine($"Wallet: {activeWallet.Name}");
                         Console.WriteLine($"Confirmed balance: {confirmed}");
                         Console.WriteLine($"Available balance: {confirmed - pendingOut}");
                         break;
                     }
                 case "8":
-                    displayService.DisplayMempool(blockChain.Mempool);
+                    displayService.DisplayMempool(blockChain.GetMempoolSnapshot());
                     break;
                 case "9":
                     RunAudit();
@@ -423,7 +542,9 @@ internal class Program
                     {
                         var myAddress = activeWallet.Address;
                         var anyTransactions = false;
-                        foreach (var historyBlock in blockChain.Chain)
+                        var chainSnapshot = blockChain.GetChainSnapshot();
+                        var mempoolSnapshot = blockChain.GetMempoolSnapshot();
+                        foreach (var historyBlock in chainSnapshot)
                         {
                             foreach (var tx in historyBlock.Transactions)
                             {
@@ -433,7 +554,7 @@ internal class Program
                                 Console.WriteLine($"[block {historyBlock.Index}] {sign}{tx.Amount} | {tx.From} -> {tx.To}");
                             }
                         }
-                        foreach (var tx in blockChain.Mempool.transactionsPending)
+                        foreach (var tx in mempoolSnapshot)
                         {
                             if (tx.From != myAddress && tx.To != myAddress) continue;
                             anyTransactions = true;
@@ -461,13 +582,25 @@ internal class Program
                     }
                 case "13":
                     {
-                        var lastBlock = blockChain.Chain.Last();
-                        Console.WriteLine($"Blocks: {blockChain.Chain.Count}");
+                        var chainSnapshot = blockChain.GetChainSnapshot();
+                        var lastBlock = chainSnapshot.Last();
+                        Console.WriteLine($"Blocks: {chainSnapshot.Count}");
                         Console.WriteLine($"Last block: #{lastBlock.Index} {lastBlock.Hash}");
                         Console.WriteLine($"Difficulty: {blockChain.Difficulty}");
-                        Console.WriteLine($"Pending transactions: {blockChain.Mempool.Count}");
+                        Console.WriteLine($"Pending transactions: {blockChain.GetMempoolSnapshot().Count}");
                         Console.WriteLine($"Peers: {p2pService.GetPeers().Count}");
-                        Console.WriteLine($"Chain valid: {blockChain.IsChainValid(blockChain.Chain)}");
+                        Console.WriteLine($"Chain valid: {blockChain.IsChainValid(chainSnapshot)}");
+                        break;
+                    }
+                case "14":
+                    {
+                        if (miningTask is { IsCompleted: false })
+                        {
+                            Console.WriteLine("Mining is in progress. Wait for it to finish before running the comparison.");
+                            break;
+                        }
+
+                        await RunMiningBenchmarkAsync();
                         break;
                     }
                 default:
@@ -477,6 +610,12 @@ internal class Program
             
             PrintMenu();
             enter = Console.ReadLine();
+        }
+
+        if (miningTask != null)
+        {
+            activeMiningCts?.Cancel();
+            await miningTask;
         }
     }
 }

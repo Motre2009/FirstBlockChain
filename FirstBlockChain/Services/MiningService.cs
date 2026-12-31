@@ -39,4 +39,135 @@ public class MiningService
             block.Nonce++;
         }
     }
+
+    public Block MineBlockSequential(Block block, int difficulty, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(block);
+        ValidateDifficulty(difficulty);
+        return MineSequentialCore(CloneBlock(block), difficulty, cancellationToken);
+    }
+
+    public Task<Block> MineBlockAsync(Block block, int difficulty, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(block);
+        ValidateDifficulty(difficulty);
+
+        return Task.Run(() => MineSequentialCore(CloneBlock(block), difficulty, cancellationToken), cancellationToken);
+    }
+
+    public async Task<Block> MineBlockParallelAsync(Block block, int difficulty, int? workerCount = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(block);
+        ValidateDifficulty(difficulty);
+
+        int workers = workerCount ?? Environment.ProcessorCount;
+        if (workers <= 0)
+            throw new ArgumentOutOfRangeException(nameof(workerCount));
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string target = new string('0', difficulty);
+        int startNonce = block.Nonce;
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Block? winner = null;
+        var stopwatch = Stopwatch.StartNew();
+        var tasks = new Task[workers];
+
+        for (int i = 0; i < workers; i++)
+        {
+            int workerIndex = i;
+            tasks[i] = Task.Factory.StartNew(() =>
+            {
+                var candidate = CloneBlock(block);
+                candidate.Difficulty = difficulty;
+
+                for (long nonce = (long)startNonce + workerIndex; nonce <= int.MaxValue; nonce += workers)
+                {
+                    if (linkedCts.IsCancellationRequested)
+                        return;
+
+                    candidate.Nonce = (int)nonce;
+                    candidate.Hash = _hashingService.ComputeHashBlock(candidate);
+
+                    if (candidate.Hash.StartsWith(target, StringComparison.Ordinal))
+                    {
+                        if (Interlocked.CompareExchange(ref winner, candidate, null) == null)
+                            linkedCts.Cancel();
+                        return;
+                    }
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+
+        try
+        {
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch
+        {
+            linkedCts.Cancel();
+            throw;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (winner == null)
+        {
+            if (linkedCts.IsCancellationRequested)
+                throw new OperationCanceledException("Mining was cancelled.", linkedCts.Token);
+
+            throw new InvalidOperationException("No valid nonce was found in the nonce range.");
+        }
+
+        stopwatch.Stop();
+        winner.MiningDuration = stopwatch.Elapsed.TotalSeconds;
+        return winner;
+    }
+
+    private Block MineSequentialCore(Block candidate, int difficulty, CancellationToken cancellationToken)
+    {
+        string target = new string('0', difficulty);
+        candidate.Difficulty = difficulty;
+        var stopwatch = Stopwatch.StartNew();
+
+        for (long nonce = candidate.Nonce; nonce <= int.MaxValue; nonce++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            candidate.Nonce = (int)nonce;
+            candidate.Hash = _hashingService.ComputeHashBlock(candidate);
+
+            if (candidate.Hash.StartsWith(target, StringComparison.Ordinal))
+            {
+                stopwatch.Stop();
+                candidate.MiningDuration = stopwatch.Elapsed.TotalSeconds;
+                return candidate;
+            }
+        }
+
+        throw new InvalidOperationException("No valid nonce was found in the nonce range.");
+    }
+
+    private static Block CloneBlock(Block source)
+    {
+        return new Block
+        {
+            Index = source.Index,
+            Author = source.Author,
+            Timestamp = source.Timestamp,
+            Transactions = new List<Transaction>(source.Transactions ?? new List<Transaction>()),
+            Hash = source.Hash,
+            Difficulty = source.Difficulty,
+            PreviousHash = source.PreviousHash,
+            Nonce = source.Nonce,
+            MerkleRoot = source.MerkleRoot,
+            MiningDuration = source.MiningDuration
+        };
+    }
+
+    private static void ValidateDifficulty(int difficulty)
+    {
+        if (difficulty < 0)
+            throw new ArgumentOutOfRangeException(nameof(difficulty));
+    }
 }
