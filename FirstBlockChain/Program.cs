@@ -20,6 +20,8 @@ internal class Program
         ("Double spending", TestDoubleSpending),
         ("Fake Coinbase", TestFakeCoinbase),
         ("Invalid sender", TestInvalidSender),
+        ("Owner forgery (Bob key)", TestOwnerForgeryWithOwnKey),
+        ("Verification center", TestVerificationCenter),
         ("Replay attack", TestReplayAttack),
         ("Difficulty validation", TestDifficultyValidation),
     };
@@ -187,6 +189,123 @@ internal class Program
             return false;
         }
     }
+    private static bool TestOwnerForgeryWithOwnKey()
+    {
+        var env = CreateTestEnvironment();
+        try
+        {
+            if (!MineBlocks(env.chain, env.alice.Address, 1))
+            {
+                return false;
+            }
+
+            var transaction = new Transaction(env.alice.Address, env.bob.Address, 10)
+            {
+                SenderPublicKey = env.bob.PublicKey
+            };
+            transaction.Signature = env.bob.Sign(transaction.GetDataToSign());
+
+            try
+            {
+                env.chain.AddTransaction(transaction);
+                return false;
+            }
+            catch (Exception)
+            {
+            }
+
+            return env.chain.Mempool.Count == 0;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static bool TestVerificationCenter()
+    {
+        var env = CreateTestEnvironment();
+        try
+        {
+            if (!MineBlocks(env.chain, env.alice.Address, 1))
+            {
+                return false;
+            }
+
+            var center = new TransactionVerificationCenter();
+
+            var valid = env.transactionService.CreateTransaction(env.alice, env.bob.Address, 5);
+            var validResult = center.SubmitTransaction(env.chain, valid);
+            if (!validResult.IsValid)
+            {
+                return false;
+            }
+
+            var tampered = env.transactionService.CreateTransaction(env.alice, env.bob.Address, 5);
+            tampered.Amount = 10;
+            var tamperedResult = center.SubmitTransaction(env.chain, tampered);
+            if (tamperedResult.IsValid)
+            {
+                return false;
+            }
+
+            var missingSignature = env.transactionService.CreateTransaction(env.alice, env.bob.Address, 5);
+            missingSignature.Signature = Array.Empty<byte>();
+            var missingResult = center.SubmitTransaction(env.chain, missingSignature);
+            if (missingResult.IsValid)
+            {
+                return false;
+            }
+
+            var mempoolIds = env.chain.GetMempoolSnapshot().Select(t => t.Id).ToHashSet();
+            var chainIds = env.chain.GetChainSnapshot()
+                .SelectMany(b => b.Transactions)
+                .Select(t => t.Id)
+                .ToHashSet();
+
+            if (!mempoolIds.Contains(valid.Id))
+            {
+                return false;
+            }
+
+            if (mempoolIds.Contains(tampered.Id) || chainIds.Contains(tampered.Id))
+            {
+                return false;
+            }
+
+            if (mempoolIds.Contains(missingSignature.Id) || chainIds.Contains(missingSignature.Id))
+            {
+                return false;
+            }
+
+            var validLookup = center.VerifyById(valid.Id);
+            var tamperedLookup = center.VerifyById(tampered.Id);
+            var missingLookup = center.VerifyById(missingSignature.Id);
+
+            if (validLookup == null || !validLookup.IsValid)
+            {
+                return false;
+            }
+
+            if (tamperedLookup == null || tamperedLookup.IsValid)
+            {
+                return false;
+            }
+
+            if (missingLookup == null || missingLookup.IsValid)
+            {
+                return false;
+            }
+
+            var report = center.GetReport();
+            return report.TotalChecked == 3 && report.Accepted == 1 && report.Rejected == 2;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     private static bool TestReplayAttack()
     {
         var env = CreateTestEnvironment();
@@ -340,9 +459,210 @@ internal class Program
         Console.WriteLine($"Chain valid: {demoChain.IsValid()}");
     }
 
+    private static string DescribeVerification(TransactionVerificationResult? result)
+    {
+        if (result == null)
+        {
+            return "Not found";
+        }
+
+        return result.IsValid ? "Valid" : $"Invalid - {result.Reason}";
+    }
+
+    private static void RunWalletSecurityDemo(bool allowLookup = false)
+    {
+        Console.WriteLine("========== WALLET SECURITY ==========");
+
+        var chain = new BlockChain(1);
+        var walletService = new WalletService();
+        var transactionService = new TransactionService();
+        var balanceService = new BalanceService();
+        var center = new TransactionVerificationCenter();
+
+        var alice = walletService.CreateWallet("Alice");
+        var bob = walletService.CreateWallet("Bob");
+        var charlie = walletService.CreateWallet("Charlie");
+        var dave = walletService.CreateWallet("Dave");
+        var wallets = new List<Wallet> { alice, bob, charlie, dave };
+
+        Console.WriteLine();
+        Console.WriteLine("--- 1. Wallets and search by address ---");
+        foreach (var wallet in wallets)
+        {
+            Console.WriteLine($"{wallet.Name} | {wallet.Address}");
+        }
+
+        var foundAlice = walletService.FindByAddress(wallets, alice.Address);
+        Console.WriteLine($"Search {alice.Address}: {(foundAlice != null ? $"found {foundAlice.Name}" : "not found")}");
+        const string unknownAddress = "UNKNOWN000";
+        var foundUnknown = walletService.FindByAddress(wallets, unknownAddress);
+        Console.WriteLine($"Search {unknownAddress}: {(foundUnknown != null ? $"found {foundUnknown.Name}" : "not found")}");
+
+        Console.WriteLine();
+        Console.WriteLine("--- 2. Funding isolated test chain ---");
+        foreach (var wallet in wallets)
+        {
+            var funding = chain.MinePending(wallet.Address);
+            if (!funding.success)
+            {
+                Console.WriteLine($"Could not fund {wallet.Name}.");
+                return;
+            }
+        }
+
+        Console.WriteLine($"Test chain blocks: {chain.GetChainSnapshot().Count} (genesis + {wallets.Count} reward blocks)");
+        foreach (var wallet in wallets)
+        {
+            Console.WriteLine($"{wallet.Name} balance: {balanceService.GetBalance(wallet.Address, chain.GetChainSnapshot())}");
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("--- 3. Valid signed transactions between different users ---");
+        var validPlans = new (string Label, Transaction Transaction)[]
+        {
+            ("Alice -> Bob", transactionService.CreateTransaction(alice, bob.Address, 5)),
+            ("Bob -> Charlie", transactionService.CreateTransaction(bob, charlie.Address, 7)),
+            ("Charlie -> Dave", transactionService.CreateTransaction(charlie, dave.Address, 3)),
+            ("Dave -> Alice", transactionService.CreateTransaction(dave, alice.Address, 4)),
+            ("Bob -> Dave", transactionService.CreateTransaction(bob, dave.Address, 6))
+        };
+
+        int number = 1;
+        foreach (var plan in validPlans)
+        {
+            var tx = plan.Transaction;
+            var signatureValid = walletService.VerifySignature(tx.SenderPublicKey, tx.GetDataToSign(), tx.Signature);
+            var submitResult = center.SubmitTransaction(chain, tx);
+            var lookupResult = center.VerifyById(tx.Id);
+
+            Console.WriteLine($"#{number++} {plan.Label} | amount {tx.Amount} | Id {tx.Id}");
+            Console.WriteLine($"   Digital signature valid: {signatureValid}");
+            Console.WriteLine($"   Submitted: {DescribeVerification(submitResult)}");
+            Console.WriteLine($"   Verify by Id: {DescribeVerification(lookupResult)}");
+        }
+
+        Console.WriteLine($"Mempool after valid submissions: {chain.GetMempoolSnapshot().Count}");
+        var miningResult = chain.MinePending(dave.Address);
+        Console.WriteLine($"Mined block: success={miningResult.success}, transactions={miningResult.data?.Transactions.Count}");
+        var confirmedIds = chain.GetChainSnapshot()
+            .SelectMany(b => b.Transactions)
+            .Select(t => t.Id)
+            .ToHashSet();
+        Console.WriteLine($"All 5 valid transactions confirmed: {validPlans.All(p => confirmedIds.Contains(p.Transaction.Id))}");
+        Console.WriteLine($"Mempool after mining: {chain.GetMempoolSnapshot().Count}");
+        foreach (var wallet in wallets)
+        {
+            Console.WriteLine($"{wallet.Name} balance: {balanceService.GetBalance(wallet.Address, chain.GetChainSnapshot())}");
+        }
+
+        var rejectedIds = new List<string>();
+
+        TransactionVerificationResult SubmitForCheck(string title, Transaction tx)
+        {
+            var submitResult = center.SubmitTransaction(chain, tx);
+            var lookupResult = center.VerifyById(tx.Id);
+            Console.WriteLine(title);
+            Console.WriteLine($"   Id: {tx.Id}");
+            Console.WriteLine($"   Submitted: {DescribeVerification(submitResult)}");
+            Console.WriteLine($"   Verify by Id: {DescribeVerification(lookupResult)}");
+            if (!submitResult.IsValid && !rejectedIds.Contains(tx.Id))
+            {
+                rejectedIds.Add(tx.Id);
+            }
+
+            return submitResult;
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("--- 4. Tampering with data after signing ---");
+        var tamperedAmount = transactionService.CreateTransaction(alice, bob.Address, 2);
+        tamperedAmount.Amount = 20;
+        SubmitForCheck("Changed amount (Alice -> Bob):", tamperedAmount);
+
+        var tamperedRecipient = transactionService.CreateTransaction(alice, bob.Address, 2);
+        tamperedRecipient.To = charlie.Address;
+        SubmitForCheck("Changed recipient (Alice -> Bob became Alice -> Charlie):", tamperedRecipient);
+
+        var missingSignature = transactionService.CreateTransaction(alice, bob.Address, 2);
+        missingSignature.Signature = Array.Empty<byte>();
+        SubmitForCheck("Missing signature:", missingSignature);
+
+        var mempoolAfterRejected = chain.GetMempoolSnapshot();
+        Console.WriteLine($"Mempool after rejected submissions: {mempoolAfterRejected.Count}");
+
+        Console.WriteLine();
+        Console.WriteLine("--- 5. Owner forgery (Level 3) ---");
+        Console.WriteLine("Threat model: Bob knows Alice's public address and has his own key pair.");
+
+        var bobOwnKeySpoof = new Transaction(alice.Address, bob.Address, 1)
+        {
+            SenderPublicKey = bob.PublicKey
+        };
+        bobOwnKeySpoof.Signature = bob.Sign(bobOwnKeySpoof.GetDataToSign());
+        SubmitForCheck("Bob claims From=Alice, inserts his own public key, signs with his private key:", bobOwnKeySpoof);
+
+        var bobAliceKeySpoof = new Transaction(alice.Address, bob.Address, 1)
+        {
+            SenderPublicKey = alice.PublicKey
+        };
+        bobAliceKeySpoof.Signature = bob.Sign(bobAliceKeySpoof.GetDataToSign());
+        SubmitForCheck("Bob claims From=Alice, inserts Alice's public key, signs with his private key:", bobAliceKeySpoof);
+
+        var trueAliceTransaction = transactionService.CreateTransaction(alice, charlie.Address, 2);
+        Console.WriteLine("A real transaction from Alice (signed with Alice's private key):");
+        Console.WriteLine($"   Id: {trueAliceTransaction.Id}");
+        Console.WriteLine($"   Submitted: {DescribeVerification(center.SubmitTransaction(chain, trueAliceTransaction))}");
+        Console.WriteLine($"   Verify by Id: {DescribeVerification(center.VerifyById(trueAliceTransaction.Id))}");
+
+        var mempoolAfterTrueAlice = chain.GetMempoolSnapshot();
+        var allMempoolIds = mempoolAfterTrueAlice.Select(t => t.Id).ToHashSet();
+        var allChainIds = chain.GetChainSnapshot()
+            .SelectMany(b => b.Transactions)
+            .Select(t => t.Id)
+            .ToHashSet();
+
+        Console.WriteLine($"Mempool now: {mempoolAfterTrueAlice.Count} (true Alice transaction is waiting)");
+        Console.WriteLine($"True Alice transaction in mempool: {allMempoolIds.Contains(trueAliceTransaction.Id)}");
+        Console.WriteLine($"Rejected transactions in mempool: {rejectedIds.Count(id => allMempoolIds.Contains(id))}");
+        Console.WriteLine($"Rejected transactions in blockchain: {rejectedIds.Count(id => allChainIds.Contains(id))}");
+
+        Console.WriteLine();
+        Console.WriteLine("--- 6. Verification center report ---");
+        var report = center.GetReport();
+        Console.WriteLine($"Total checked: {report.TotalChecked}");
+        Console.WriteLine($"Accepted: {report.Accepted}");
+        Console.WriteLine($"Rejected: {report.Rejected}");
+        Console.WriteLine("Rejected transactions stored in the center:");
+        foreach (var id in rejectedIds)
+        {
+            Console.WriteLine($"   {id} -> {DescribeVerification(center.VerifyById(id))}");
+        }
+
+        if (allowLookup)
+        {
+            Console.WriteLine();
+            Console.WriteLine("--- Transaction lookup by Id (press Enter to finish) ---");
+            while (true)
+            {
+                Console.Write("Enter transaction Id: ");
+                var id = Console.ReadLine();
+                if (string.IsNullOrWhiteSpace(id))
+                {
+                    break;
+                }
+
+                Console.WriteLine(DescribeVerification(center.VerifyById(id.Trim())));
+            }
+        }
+
+        Console.WriteLine($"Test chain valid: {chain.IsValid()}");
+        Console.WriteLine($"Test chain file path: {(string.IsNullOrWhiteSpace(chain.FilePath) ? "(none - in-memory only)" : chain.FilePath)}");
+        Console.WriteLine("========== END WALLET SECURITY ==========");
+    }
+
     private static void RunBlockchainSecurityDemo()
     {
-        Console.WriteLine("========== BLOCKCHAIN SECURITY DEMO ==========");
+        Console.WriteLine("========== BLOCKCHAIN SECURITY ==========");
         var demoChain = new BlockChain(2, 5);
         while (demoChain.Chain.Count < 8)
         {
@@ -479,6 +799,18 @@ internal class Program
 
     static async Task Main(string[] args)
     {
+        if (args.Contains("--security-demo", StringComparer.OrdinalIgnoreCase))
+        {
+            RunWalletSecurityDemo();
+            return;
+        }
+
+        if (args.Contains("--audit", StringComparer.OrdinalIgnoreCase))
+        {
+            RunAudit();
+            return;
+        }
+
         Console.WriteLine("Enter port:");
         var port = int.Parse(Console.ReadLine());
 
@@ -525,9 +857,10 @@ internal class Program
             Console.WriteLine("12. Show peers");
             Console.WriteLine("13. Blockchain state");
             Console.WriteLine("14. Compare mining performance");
-            Console.WriteLine("15. Blockchain security demo");
-            Console.WriteLine("16. Safe block creation demo");
+            Console.WriteLine("15. Blockchain security");
+            Console.WriteLine("16. Safe block creation");
             Console.WriteLine("17. Exit");
+            Console.WriteLine("18. Wallet security");
         }
 
         Task? miningTask = null;
@@ -758,6 +1091,9 @@ internal class Program
                     break;
                 case "16":
                     RunSafeBlockCreationDemo();
+                    break;
+                case "18":
+                    RunWalletSecurityDemo(allowLookup: true);
                     break;
                 default:
                     Console.WriteLine("Invalid option. Please try again.");

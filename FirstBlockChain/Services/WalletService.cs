@@ -31,4 +31,13 @@ public class WalletService
     {
         return Convert.ToBase64String(publickey)[^10..];
     }
+
+    public Wallet? FindByAddress(IEnumerable<Wallet> wallets, string address)
+    {
+        if (wallets == null || string.IsNullOrWhiteSpace(address))
+            return null;
+
+        var normalizedAddress = address.Trim();
+        return wallets.FirstOrDefault(w => string.Equals(w.Address, normalizedAddress, StringComparison.Ordinal));
+    }
 }
