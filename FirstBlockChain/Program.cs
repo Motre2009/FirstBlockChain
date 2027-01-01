@@ -660,6 +660,34 @@ internal class Program
         Console.WriteLine("========== END WALLET SECURITY ==========");
     }
 
+    private static void RunHalvingDemo()
+    {
+        Console.WriteLine("========== HALVING DEMO ==========");
+        var demoChain = new BlockChain(1);
+
+        var nextIndex = demoChain.GetChainSnapshot().Last().Index + 1;
+        Console.WriteLine($"Current reward for block #{nextIndex}: {demoChain.GetCurrentReward().ToString(CultureInfo.InvariantCulture)}");
+
+        for (int i = 0; i < 11; i++)
+        {
+            var result = demoChain.MinePending("HalvingDemoMiner");
+            if (!result.success || result.data == null)
+            {
+                Console.WriteLine("Could not mine the demo block.");
+                return;
+            }
+
+            var block = result.data;
+            var reward = block.Transactions.First(t => t.IsCoinbase).Amount;
+            Console.WriteLine($"Block #{block.Index}: reward = {reward.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        nextIndex = demoChain.GetChainSnapshot().Last().Index + 1;
+        Console.WriteLine($"Current reward for block #{nextIndex}: {demoChain.GetCurrentReward().ToString(CultureInfo.InvariantCulture)}");
+        Console.WriteLine($"IsValid: {demoChain.IsValid()}");
+        Console.WriteLine("========== END HALVING DEMO ==========");
+    }
+
     private static void RunBlockchainSecurityDemo()
     {
         Console.WriteLine("========== BLOCKCHAIN SECURITY ==========");
@@ -802,6 +830,12 @@ internal class Program
         if (args.Contains("--security-demo", StringComparer.OrdinalIgnoreCase))
         {
             RunWalletSecurityDemo();
+            return;
+        }
+
+        if (args.Contains("--halving-demo", StringComparer.OrdinalIgnoreCase))
+        {
+            RunHalvingDemo();
             return;
         }
 
@@ -1070,6 +1104,7 @@ internal class Program
                         Console.WriteLine($"Blocks: {chainSnapshot.Count}");
                         Console.WriteLine($"Last block: #{lastBlock.Index} {lastBlock.Hash}");
                         Console.WriteLine($"Difficulty: {blockChain.Difficulty}");
+                        Console.WriteLine($"Current reward: {blockChain.GetCurrentReward().ToString(CultureInfo.InvariantCulture)}");
                         Console.WriteLine($"Pending transactions: {blockChain.GetMempoolSnapshot().Count}");
                         Console.WriteLine($"Peers: {p2pService.GetPeers().Count}");
                         Console.WriteLine($"Chain valid: {blockChain.IsChainValid(chainSnapshot)}");

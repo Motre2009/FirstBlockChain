@@ -27,7 +27,8 @@ public class BlockChain
     public readonly int _adjustmentInterval = 3;
     private readonly int _maxDifficulty;
     public int MaxTransactionsPerBlock { get; private set; } = 6;
-    private readonly decimal minerReward = 30;
+    private const decimal InitialMinerReward = 30m;
+    private const int HalvingInterval = 5;
     private CancellationTokenSource? _activeMiningCts;
 
     public BlockChain(int difficulty, int maxDifficulty = int.MaxValue)
@@ -40,6 +41,29 @@ public class BlockChain
         Difficulty = difficulty;
         _maxDifficulty = Math.Max(1, maxDifficulty);
         CreateGenesisBlock();
+    }
+
+    public decimal GetCurrentReward()
+    {
+        lock (this)
+        {
+            return GetRewardForBlock(Chain[^1].Index + 1);
+        }
+    }
+
+    public decimal GetRewardForBlock(int index)
+    {
+        if (index < 0)
+            throw new ArgumentOutOfRangeException(nameof(index), "Block index cannot be negative.");
+        if (index == 0)
+            return 0;
+
+        int halvings = (index - 1) / HalvingInterval;
+        decimal reward = InitialMinerReward;
+        for (int i = 0; i < halvings && reward > 0; i++)
+            reward /= 2;
+
+        return reward;
     }
 
     public void SaveToFile()
@@ -123,13 +147,14 @@ public class BlockChain
             if (string.IsNullOrWhiteSpace(minerAddress))
                 return (false, "Miner address is required.", null);
 
-            var coinbaseTransaction = Transaction.CreateCoinbaseTransaction(minerAddress, minerReward);
+            var previousBlock = Chain[Chain.Count - 1];
+            int nextBlockIndex = previousBlock.Index + 1;
+            var coinbaseTransaction = Transaction.CreateCoinbaseTransaction(minerAddress, GetRewardForBlock(nextBlockIndex));
             transactionCopy.Insert(0, coinbaseTransaction);
 
-            var previousBlock = Chain[Chain.Count - 1];
             var newBlock = new Block
             {
-                Index = previousBlock.Index + 1,
+                Index = nextBlockIndex,
                 Author = minerAddress,
                 Transactions = transactionCopy,
                 PreviousHash = previousBlock.Hash,
@@ -173,13 +198,14 @@ public class BlockChain
 
             var batchTransactionsSnapshot = Mempool.Peek(MaxTransactionsPerBlock - 1);
             batchTransactions = new List<Transaction>(batchTransactionsSnapshot);
-            var coinbaseTransaction = Transaction.CreateCoinbaseTransaction(minerAddress, minerReward);
-            var transactionCopy = new List<Transaction>(batchTransactions);
-            transactionCopy.Insert(0, coinbaseTransaction);
 
             startingTip = Chain[Chain.Count - 1];
             startingCount = Chain.Count;
             difficulty = Difficulty;
+            var coinbaseTransaction = Transaction.CreateCoinbaseTransaction(minerAddress, GetRewardForBlock(startingTip.Index + 1));
+            var transactionCopy = new List<Transaction>(batchTransactions);
+            transactionCopy.Insert(0, coinbaseTransaction);
+
             newBlock = new Block
             {
                 Index = startingTip.Index + 1,
@@ -392,6 +418,9 @@ public class BlockChain
             if (currentBlock == null)
                 return (null, $"Block at position {i} is null");
 
+            if (currentBlock.Index != i)
+                return (currentBlock, "Invalid block index");
+
             if (currentBlock.Hash != _hashingService.ComputeHashBlock(currentBlock))
                 return (currentBlock, "Invalid hash");
 
@@ -509,6 +538,9 @@ public class BlockChain
         if (chainHistory == null)
             return (false, "Blockchain history cannot be null.");
 
+        if (block.Index < 0)
+            return (false, "Block index cannot be negative.");
+
         if (block.Transactions == null)
             return (false, "Block transactions cannot be null.");
 
@@ -539,7 +571,7 @@ public class BlockChain
 
         var rewardTransaction = transactions[0];
         if (!rewardTransaction.IsCoinbase ||
-            rewardTransaction.Amount != minerReward ||
+            rewardTransaction.Amount != GetRewardForBlock(block.Index) ||
             rewardTransaction.From != "Coinbase" ||
             string.IsNullOrWhiteSpace(rewardTransaction.To))
         {
