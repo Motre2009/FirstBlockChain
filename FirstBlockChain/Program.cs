@@ -120,15 +120,16 @@ internal class Program
             {
                 try
                 {
-                    var transaction = env.transactionService.CreateTransaction(env.alice, env.bob.Address, 10);
+                    var transaction = env.transactionService.CreateTransaction(env.alice, env.bob.Address, 20);
                     env.chain.AddTransaction(transaction);
                 }
                 catch (Exception) { }
             }
 
             var balance = env.balanceService.GetBalance(env.alice.Address, env.chain.Chain);
-            var sum = env.chain.Mempool.transactionsPending.Sum(t => t.Amount);
-            return sum <= balance;
+            var pending = env.chain.Mempool.transactionsPending;
+            var sum = pending.Sum(t => t.Amount);
+            return pending.Count == 1 && sum <= balance;
         }
         catch (Exception)
         {
@@ -412,11 +413,12 @@ internal class Program
         var balanceService = new BalanceService();
         var alice = walletService.CreateWallet("Alice");
         var bob = walletService.CreateWallet("Bob");
+        var charlie = walletService.CreateWallet("Charlie");
 
-        Console.WriteLine("Setup: mining a reward for Alice...");
-        if (!demoChain.MinePending(alice.Address).success)
+        Console.WriteLine("Setup: mining rewards for Alice and Charlie...");
+        if (!demoChain.MinePending(alice.Address).success || !demoChain.MinePending(charlie.Address).success)
         {
-            Console.WriteLine("Could not fund Alice.");
+            Console.WriteLine("Could not fund demo wallets.");
             return;
         }
 
@@ -429,19 +431,25 @@ internal class Program
             return;
         }
 
-        Console.WriteLine($"Setup complete: blocks = {demoChain.GetChainSnapshot().Count}, Alice balance = {balanceService.GetBalance(alice.Address, demoChain.GetChainSnapshot())}");
+        Console.WriteLine($"Setup complete: blocks = {demoChain.GetChainSnapshot().Count}, Alice balance = {balanceService.GetBalance(alice.Address, demoChain.GetChainSnapshot())}, Charlie balance = {balanceService.GetBalance(charlie.Address, demoChain.GetChainSnapshot())}");
         Console.WriteLine($"Confirmed transaction Id: {confirmedTransaction.Id}");
 
         var pendingTransactions = new List<Transaction>();
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < 3; i++)
         {
             var transaction = transactionService.CreateTransaction(alice, bob.Address, 1);
             demoChain.AddTransaction(transaction);
             pendingTransactions.Add(transaction);
         }
-        Console.WriteLine($"Pending transactions in mempool: {demoChain.GetMempoolSnapshot().Count}");
+        for (int i = 0; i < 2; i++)
+        {
+            var transaction = transactionService.CreateTransaction(charlie, bob.Address, 1);
+            demoChain.AddTransaction(transaction);
+            pendingTransactions.Add(transaction);
+        }
+        Console.WriteLine($"Pending transactions in mempool: {demoChain.GetMempoolSnapshot().Count} (3 from Alice, 2 from Charlie)");
 
-        var invalidTransaction = transactionService.CreateTransaction(alice, bob.Address, 2);
+        var invalidTransaction = transactionService.CreateTransaction(charlie, bob.Address, 2);
         invalidTransaction.Amount = 3;
         var invalidList = pendingTransactions.Take(4).ToList();
         invalidList.Add(invalidTransaction);
@@ -660,6 +668,123 @@ internal class Program
         Console.WriteLine("========== END WALLET SECURITY ==========");
     }
 
+    private static void RunMempoolLimitsDemo()
+    {
+        Console.WriteLine("========== MEMPOOL LIMITS DEMO ==========");
+        var currentTime = DateTime.UtcNow;
+        var chain = new BlockChain(1, utcNow: () => currentTime);
+        var walletService = new WalletService();
+        var transactionService = new TransactionService();
+        var balanceService = new BalanceService();
+        var alice = walletService.CreateWallet("Alice");
+        var bob = walletService.CreateWallet("Bob");
+
+        if (!chain.MinePending(alice.Address).success)
+        {
+            Console.WriteLine("Could not fund Alice.");
+            return;
+        }
+
+        Console.WriteLine($"Demo clock: {currentTime:O}");
+        Console.WriteLine($"Alice balance: {balanceService.GetBalance(alice.Address, chain.GetChainSnapshot())}");
+
+        Console.WriteLine();
+        Console.WriteLine("--- 1. Maximum 3 unconfirmed outgoing transactions per wallet ---");
+        var accepted = 0;
+        var rejected = 0;
+        var fourthReason = string.Empty;
+        for (int i = 1; i <= 4; i++)
+        {
+            var tx = transactionService.CreateTransaction(alice, bob.Address, 1);
+            try
+            {
+                chain.SubmitTransaction(tx);
+                accepted++;
+                Console.WriteLine($"Attempt #{i}: accepted {tx.Id}");
+            }
+            catch (Exception ex)
+            {
+                rejected++;
+                if (i == 4)
+                {
+                    fourthReason = ex.Message;
+                }
+                Console.WriteLine($"Attempt #{i}: rejected {tx.Id} - {ex.Message}");
+            }
+        }
+        var fourthRejected = accepted == 3 && rejected == 1 && fourthReason.Contains("limit", StringComparison.OrdinalIgnoreCase);
+        Console.WriteLine($"Pending after 4 attempts: {chain.GetMempoolSnapshot().Count} (accepted: {accepted}, rejected: {rejected})");
+        Console.WriteLine($"Fourth transaction rejected by wallet limit: {fourthRejected}");
+
+        Console.WriteLine();
+        Console.WriteLine("--- 2. Expiration after 2 minutes in the mempool ---");
+        currentTime = currentTime.AddMinutes(2).AddSeconds(1);
+        Console.WriteLine($"Advanced demo clock by 2 minutes 1 second: {currentTime:O}");
+        var afterExpiry = chain.GetMempoolSnapshot();
+        var expiredRemoved = afterExpiry.Count == 0;
+        Console.WriteLine($"Pending after expiry check: {afterExpiry.Count}");
+        Console.WriteLine($"Expired transactions removed: {expiredRemoved}");
+
+        Console.WriteLine();
+        Console.WriteLine("--- 3. Replay of a confirmed transaction ---");
+        var confirmedTransaction = transactionService.CreateTransaction(alice, bob.Address, 2);
+        chain.SubmitTransaction(confirmedTransaction);
+        if (!chain.MinePending(bob.Address).success)
+        {
+            Console.WriteLine("Could not confirm the transaction.");
+            return;
+        }
+        Console.WriteLine($"Confirmed transaction Id: {confirmedTransaction.Id}");
+        Console.WriteLine($"IsAlreadyInChain: {chain.IsAlreadyInChain(confirmedTransaction.Id)}");
+        var replayRejected = false;
+        try
+        {
+            chain.SubmitTransaction(confirmedTransaction);
+            Console.WriteLine("Replay rejected: False (unexpected acceptance)");
+        }
+        catch (Exception ex)
+        {
+            replayRejected = true;
+            Console.WriteLine($"Replay rejected: True - {ex.Message}");
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("--- 4. Chain replacement does not extend mempool lifetime ---");
+        var reorgTime = DateTime.UtcNow;
+        var reorgChain = new BlockChain(1, utcNow: () => reorgTime);
+        if (!reorgChain.MinePending(alice.Address).success)
+        {
+            Console.WriteLine("Could not fund Alice for the replacement scenario.");
+            return;
+        }
+        var queuedTransaction = transactionService.CreateTransaction(alice, bob.Address, 1);
+        reorgChain.SubmitTransaction(queuedTransaction);
+        Console.WriteLine($"Queued transaction {queuedTransaction.Id} at {reorgTime:O}");
+
+        reorgTime = reorgTime.AddMinutes(1);
+        var replacementChain = new BlockChain(1);
+        if (!replacementChain.MinePending(alice.Address).success || !replacementChain.MinePending("ReplacementMiner").success)
+        {
+            Console.WriteLine("Could not build the replacement chain.");
+            return;
+        }
+        var replaced = reorgChain.TryReplaceChain(replacementChain.Chain);
+        var pendingAfterRebuild = reorgChain.GetMempoolSnapshot();
+        Console.WriteLine($"Chain replaced at {reorgTime:O}: {replaced}, pending after rebuild: {pendingAfterRebuild.Count}");
+
+        reorgTime = reorgTime.AddMinutes(1).AddSeconds(1);
+        var afterRebuildExpiry = reorgChain.GetMempoolSnapshot();
+        var lifetimeNotExtended = replaced && pendingAfterRebuild.Count == 1 && afterRebuildExpiry.Count == 0;
+        Console.WriteLine($"Advanced demo clock to {reorgTime:O}");
+        Console.WriteLine($"Pending after original 2-minute lifetime: {afterRebuildExpiry.Count}");
+        Console.WriteLine($"Rebuild did not extend lifetime: {lifetimeNotExtended}");
+
+        var allPassed = fourthRejected && expiredRemoved && replayRejected && lifetimeNotExtended;
+        Console.WriteLine();
+        Console.WriteLine($"Mempool limits demo: {(allPassed ? "PASS" : "FAIL")}");
+        Console.WriteLine("========== END MEMPOOL LIMITS DEMO ==========");
+    }
+
     private static void RunHalvingDemo()
     {
         Console.WriteLine("========== HALVING DEMO ==========");
@@ -839,6 +964,12 @@ internal class Program
             return;
         }
 
+        if (args.Contains("--mempool-demo", StringComparer.OrdinalIgnoreCase))
+        {
+            RunMempoolLimitsDemo();
+            return;
+        }
+
         if (args.Contains("--audit", StringComparer.OrdinalIgnoreCase))
         {
             RunAudit();
@@ -895,6 +1026,7 @@ internal class Program
             Console.WriteLine("16. Safe block creation");
             Console.WriteLine("17. Exit");
             Console.WriteLine("18. Wallet security");
+            Console.WriteLine("19. Mempool limits");
         }
 
         Task? miningTask = null;
@@ -1129,6 +1261,9 @@ internal class Program
                     break;
                 case "18":
                     RunWalletSecurityDemo(allowLookup: true);
+                    break;
+                case "19":
+                    RunMempoolLimitsDemo();
                     break;
                 default:
                     Console.WriteLine("Invalid option. Please try again.");
